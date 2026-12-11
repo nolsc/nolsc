@@ -1,0 +1,36 @@
+services:
+  nolsc:
+    build:
+      context: ..
+      dockerfile: docker/openresty/Dockerfile.bookworm
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      - "9080:9080"
+    environment:
+      NOLSC_ADMIN_TOKEN: "nolsc-dev-admin-token"
+      NOLSC_HMAC_SECRET: "nolsc-dev-hmac-secret-change-me"
+      NOLSC_INTERNAL_SECRET: "nolsc-dev-internal-secret"
+      NOLSC_CACHE_DIR: "/var/cache/nolsc"
+      NOLSC_PROXY_PORT: "8080"
+    volumes:
+      - nolsc_cache_data:/var/cache/nolsc
+    depends_on:
+      - upstream-http
+      - php-fpm
+
+  upstream-http:
+    image: python:3.12-slim
+    command: ["python3", "/app/app.py"]
+    volumes:
+      - ./mock-origin:/app:ro
+
+  php-fpm:
+    image: php:8.3-fpm-alpine
+    volumes:
+      - ./php-app:/var/www/html:ro
+      - ../plugins/wordpress/nolsc-cache:/var/www/nolsc-plugin:ro
+      - ../tests/wordpress:/var/www/tests/wordpress:ro
+
+volumes:
+  nolsc_cache_data:

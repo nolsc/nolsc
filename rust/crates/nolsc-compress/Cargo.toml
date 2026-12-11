@@ -1,0 +1,14 @@
+[package]
+name = "nolsc-compress"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nolsc_compress"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nolsc-ffi-common = { path = "../nolsc-ffi-common" }
+zstd = "0.13"
+brotli = "6"
+flate2 = "1"

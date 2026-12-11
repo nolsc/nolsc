@@ -1,0 +1,34 @@
+# OS & Desktop
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime, Logs & Local Cache Data
+*.log
+*.pid
+*.sock
+*.mdb
+*.blob
+*.tmp.*
+cache/
+tmp/
+
+# Compiled Native Shared Libraries
+*.so
+*.so.*
+*.dylib
+*.dll

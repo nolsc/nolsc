@@ -1,0 +1,10 @@
+# Rust / Cargo Workspace (Cargo.lock is intentionally tracked for reproducible builds)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Coverage & Profiling
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg

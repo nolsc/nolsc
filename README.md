@@ -1,0 +1,48 @@
+# `nolsc` — OpenResty + Rust Server-Side Page Cache
+
+**`nolsc`** is a high-performance, server-side page caching engine built on **OpenResty (Nginx + LuaJIT)** and a modular **Rust FFI** core, designed as a complete drop-in alternative to **LiteSpeed Cache (LSCache)**.
+
+## Architecture Highlights
+
+- **Dual Protocol Parity**: Supports `X-LiteSpeed-Cache-Control`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Purge`, `X-LiteSpeed-Vary`, `X-LSCACHE` (`LSCACHE_ADV_CACHE=1` on FastCGI) **plus** Standard HTTP (RFC 9111 `Cache-Control`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`, `Vary`, `ETag`/`304`, `Surrogate-Key`, `Cache-Tag`, RFC 9211 `Cache-Status`).
+- **Modular Rust FFI Core (`rust/crates/`)**:
+  - `libnolsc_storage.so`: Rust `StorageBackend` trait + embedded **LMDB (`heed`)** + sharded atomic disk blobs (`> 64 KB`) with CRC32, O(1) generational tag/prefix/URL/global purge epochs, and cooperative LRU/expiry janitor.
+  - `libnolsc_esi.so`: Linear zero-backtracking O(N) ESI parser (`<esi:include>`, `<esi:inline>`, `<esi:remove>`, `<esi:comment>`, `<!--esi ... -->`).
+  - `libnolsc_compress.so`: Native `zstd`, `brotli`, and `gzip` (`flate2`) powering **Single-Origin Fetch + Canonical Zstd / Lazy Edge Variant Caching**.
+- **Pluggable Storage Abstraction**: High-level Lua `StorageAdapter` interface (`lua/nolsc/storage/interface.lua`) for non-blocking cosocket drivers (Redis/Valkey) + Rust `StorageBackend` trait for native embedded engines.
+- **Parallel ESI**: Concurrent subrequest resolution via `ngx.location.capture_multi`, allowing publicly cached pages to embed private per-user and `no-cache` blocks.
+- **Background Crawler, Control Plane & WordPress Plugin**: Load-throttled sitemap/vary warmer, authenticated Admin REST API + Dashboard + Prometheus `/metrics`, `bin/nolsc-cli`, and companion WordPress/WooCommerce plugin (`plugins/wordpress/nolsc-cache/`).
+
+## Quick Start (Docker Compose)
+
+```bash
+docker compose -f docker/docker-compose.yml up -d --build
+```
+
+Endpoints:
+- **HTTP Reverse Proxy (`proxy_pass`)**: `http://localhost:8080/`
+- **PHP-FPM FastCGI (`fastcgi_pass`)**: `http://localhost:8081/`
+- **Admin Dashboard**: `http://localhost:9080/`
+- **Prometheus Metrics**: `http://localhost:9080/metrics`
+- **Admin REST API**: `http://localhost:9080/_nolsc/api/v1/{health,stats,purge,inspect,crawler/*}`
+
+## CLI Usage
+
+```bash
+./bin/nolsc-cli health
+./bin/nolsc-cli stats
+./bin/nolsc-cli purge --tag post-1
+./bin/nolsc-cli purge --prefix cat_ --stale
+./bin/nolsc-cli inspect http://localhost:8080/
+./bin/nolsc-cli crawler start http://127.0.0.1:8080/sitemap.xml
+```
+
+## Running Tests
+
+```bash
+make test-rust
+make test-lua
+make test-e2e
+make test-wp
+make test-alpine
+```

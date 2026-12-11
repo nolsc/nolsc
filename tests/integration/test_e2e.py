@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""End-to-end integration test suite for nolsc (HTTP Proxy :8080, FastCGI :8081, Admin :9080)."""
+import concurrent.futures
+import gzip
+import http.client
+import json
+import os
+import subprocess
+import sys
+import time
+import zlib
+
+PROXY_HOST = "127.0.0.1"
+PROXY_PORT = 8080
+FCGI_PORT = 8081
+ADMIN_PORT = 9080
+ADMIN_TOKEN = os.environ.get("NOLSC_ADMIN_TOKEN", "nolsc-dev-admin-token")
+
+
+def req(port, path, method="GET", headers=None, body=None):
+    conn = http.client.HTTPConnection(PROXY_HOST, port, timeout=15)
+    hdrs = dict(headers or {})
+    if "Host" not in hdrs:
+        hdrs["Host"] = "localhost"
+    if "Accept-Encoding" not in hdrs:
+        hdrs["Accept-Encoding"] = "identity"
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read()
+    r_headers = {k.lower(): v for k, v in resp.getheaders()}
+    set_cookies = resp.headers.get_all("Set-Cookie") or []
+    conn.close()
+    return resp.status, r_headers, set_cookies, raw
+
+
+def admin_req(path, method="GET", payload=None, token=ADMIN_TOKEN):
+    hdrs = {}
+    if token is not None:
+        hdrs["Authorization"] = f"Bearer {token}"
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    st, rh, _sc, raw = req(ADMIN_PORT, path, method=method, headers=hdrs, body=body)
+    return st, rh, json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def origin_stats():
+    conn = http.client.HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=5)
+    # Query direct origin via docker exec or bypass? Wait: mock-origin isn't mapped to host;
+    # let's fetch via admin or add an uncached bypass header? Wait: /_stats has Cache-Control: no-store!
+    # So requesting /_stats via :8080 bypasses cache and reads live origin stats!
+    st, _h, _sc, raw = req(PROXY_PORT, "/_stats")
+    assert st == 200
+    return json.loads(raw.decode("utf-8"))
+
+
+def reset_all():
+    req(PROXY_PORT, "/_reset")
+    req(FCGI_PORT, "/_reset")
+    admin_req("/_nolsc/api/v1/purge", "POST", {"vhost": "localhost", "all": True})
+
+
+def wait_ready():
+    for _ in range(40):
+        try:
+            st, _h, _sc, raw = req(ADMIN_PORT, "/_nolsc/api/v1/health")
+            if st == 200 and json.loads(raw.decode()).get("ok"):
+                return
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("nolsc did not become healthy in time")
+
+
+def test_01_public_cache_and_304():
+    print("-> [1/12] Public cache HIT/MISS, Age, RFC 9211 Cache-Status, 304 Not Modified...")
+    reset_all()
+    st, h1, _sc, b1 = req(PROXY_PORT, "/public")
+    assert st == 200
+    assert h1["x-nolsc-cache"] == "miss"
+    assert h1["x-litespeed-cache"] == "miss"
+    assert "x-litespeed-tag" not in h1  # stripped by default
+    assert "Public Page #1" in b1.decode()
+
+    time.sleep(1.1)
+    st, h2, _sc, b2 = req(PROXY_PORT, "/public")
+    assert st == 200
+    assert h2["x-nolsc-cache"] == "hit"
+    assert h2["x-litespeed-cache"] == "hit"
+    assert "nolsc; hit" in h2.get("cache-status", "")
+    assert int(h2.get("age", "0")) >= 1
+    assert b2 == b1
+
+    # Conditional 304
+    etag = h2.get("etag")
+    assert etag
+    st, h3, _sc, b3 = req(PROXY_PORT, "/public", headers={"If-None-Match": etag})
+    assert st == 304
+    assert h3["x-nolsc-cache"] == "hit_304"
+    assert b3 == b""
+
+
+def test_02_single_origin_compression_and_variants():
+    print("-> [2/12] Single-origin fetch + zstd/br/gzip/identity edge compression...")
+    reset_all()
+    # Fetch once with gzip
+    st, h1, _sc, raw_gz = req(PROXY_PORT, "/public", headers={"Accept-Encoding": "gzip"})
+    assert st == 200
+    assert h1["x-nolsc-cache"] == "miss"
+    assert h1.get("content-encoding") == "gzip"
+    assert "Public Page #1" in gzip.decompress(raw_gz).decode()
+
+    # Now request br, zstd, and identity: ALL must be cache HITs with 1 total origin fetch!
+    st, h_br, _sc, raw_br = req(PROXY_PORT, "/public", headers={"Accept-Encoding": "br"})
+    assert st == 200 and h_br["x-nolsc-cache"] == "hit" and h_br.get("content-encoding") == "br"
+    assert len(raw_br) > 0
+
+    st, h_zs, _sc, raw_zs = req(PROXY_PORT, "/public", headers={"Accept-Encoding": "zstd"})
+    assert st == 200 and h_zs["x-nolsc-cache"] == "hit" and h_zs.get("content-encoding") == "zstd"
+    assert len(raw_zs) > 0
+
+    st, h_id, _sc, raw_id = req(PROXY_PORT, "/public", headers={"Accept-Encoding": "identity"})
+    assert st == 200 and h_id["x-nolsc-cache"] == "hit" and "content-encoding" not in h_id
+    assert "Public Page #1" in raw_id.decode()
+
+    # Origin gzipped response is decoded & stored canonically
+    st, hg1, _sc, raw_ogz = req(PROXY_PORT, "/origin-gzip", headers={"Accept-Encoding": "identity"})
+    assert st == 200 and hg1["x-nolsc-cache"] == "miss"
+    assert "OriginGzip #1" in raw_ogz.decode()
+    st, hg2, _sc, raw_ogz2 = req(PROXY_PORT, "/origin-gzip", headers={"Accept-Encoding": "gzip"})
+    assert st == 200 and hg2["x-nolsc-cache"] == "hit" and hg2.get("content-encoding") == "gzip"
+    assert "OriginGzip #1" in gzip.decompress(raw_ogz2).decode()
+
+    assert origin_stats().get("public") == 1
+
+
+def test_03_private_cache_isolation():
+    print("-> [3/12] Private cache HMAC nolsc_priv + CMS session isolation...")
+    reset_all()
+    st, h1, sc1, b1 = req(PROXY_PORT, "/private", headers={"Cookie": "PHPSESSID=alice", "X-Test-User": "alice"})
+    assert st == 200 and h1["x-nolsc-cache"] == "miss"
+    assert any("nolsc_priv=" in c for c in sc1)
+    priv_cookie_a = next(c.split(";", 1)[0] for c in sc1 if c.startswith("nolsc_priv="))
+
+    st, h2, _sc, b2 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID=alice; {priv_cookie_a}"})
+    assert st == 200 and h2["x-nolsc-cache"] == "hit"
+    assert h2["x-litespeed-cache"] == "hit,private"
+    assert b2 == b1
+
+    # Different user (Bob) must miss and get Bob's private copy
+    st, h3, sc3, b3 = req(PROXY_PORT, "/private", headers={"Cookie": "PHPSESSID=bob", "X-Test-User": "bob"})
+    assert st == 200 and h3["x-nolsc-cache"] == "miss"
+    assert "user=bob" in b3.decode()
+    assert "user=alice" in b2.decode()
+
+    # Even with same nolsc_priv cookie, changing PHPSESSID rotates private namespace!
+    st, h4, _sc, b4 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID=charlie; {priv_cookie_a}", "X-Test-User": "charlie"})
+    assert st == 200 and h4["x-nolsc-cache"] == "miss"
+    assert "user=charlie" in b4.decode()
+
+
+def test_04_protocol_precedence_and_std_http():
+    print("-> [4/12] LiteSpeed override precedence & pure Standard HTTP...")
+    reset_all()
+    st, h1, _sc, b1 = req(PROXY_PORT, "/override")
+    assert st == 200 and h1["x-nolsc-cache"] == "miss"
+    st, h2, _sc, b2 = req(PROXY_PORT, "/override")
+    assert st == 200 and h2["x-nolsc-cache"] == "hit" and b2 == b1
+
+    # Standard HTTP (s-maxage, Vary: Accept-Language, Surrogate-Key)
+    st, hs1, _sc, bs1 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert st == 200 and hs1["x-nolsc-cache"] == "miss" and "lang=en-US" in bs1.decode()
+    st, hs2, _sc, bs2 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert st == 200 and hs2["x-nolsc-cache"] == "hit" and bs2 == bs1
+    st, hs3, _sc, bs3 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "fr-FR"})
+    assert st == 200 and hs3["x-nolsc-cache"] == "miss" and "lang=fr-FR" in bs3.decode()
+
+    # Purge via Surrogate-Key tag
+    st, _rh, res = admin_req("/_nolsc/api/v1/purge", "POST", {"vhost": "localhost", "tags": ["std-item-9"]})
+    assert st == 200 and res["ok"]
+    st, hs4, _sc, _bs4 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert hs4["x-nolsc-cache"] == "miss"
+
+
+def test_05_dynamic_vary():
+    print("-> [5/12] Dynamic Vary (X-LiteSpeed-Vary: cookie=currency, Mobile UA, WebP)...")
+    reset_all()
+    st, h1, _sc, b1 = req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD", "User-Agent": "DesktopBrowser"})
+    assert st == 200 and h1["x-nolsc-cache"] == "miss" and "cur=USD" in b1.decode()
+    st, h2, _sc, _ = req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD", "User-Agent": "DesktopBrowser"})
+    assert h2["x-nolsc-cache"] == "hit"
+
+    st, h3, _sc, b3 = req(PROXY_PORT, "/vary", headers={"Cookie": "currency=EUR", "User-Agent": "DesktopBrowser"})
+    assert h3["x-nolsc-cache"] == "miss" and "cur=EUR" in b3.decode()
+
+    st, h4, _sc, _ = req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD", "User-Agent": "Mozilla/5.0 (iPhone; Mobile)"})
+    assert h4["x-nolsc-cache"] == "miss"
+
+    st, h5, _sc, _ = req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD", "User-Agent": "DesktopBrowser", "Accept": "image/webp"})
+    assert h5["x-nolsc-cache"] == "miss"
+
+
+def test_06_large_blob_disk_storage():
+    print("-> [6/12] Large (>100KB) external disk blob storage & integrity...")
+    reset_all()
+    st, h1, _sc, b1 = req(PROXY_PORT, "/large")
+    assert st == 200 and h1["x-nolsc-cache"] == "miss" and len(b1) > 100_000
+    st, h2, _sc, b2 = req(PROXY_PORT, "/large")
+    assert st == 200 and h2["x-nolsc-cache"] == "hit" and b2 == b1
+
+
+def test_07_smart_purges_and_auth():
+    print("-> [7/12] Tag, prefix, URL, POST-header purges & Admin API auth...")
+    reset_all()
+    req(PROXY_PORT, "/public")
+    req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD"})
+
+    # Reject unauthenticated Admin API call
+    st_unauth, _h, _res = admin_req("/_nolsc/api/v1/purge", "POST", {"all": True}, token="wrong-token")
+    assert st_unauth == 401
+
+    # Prefix purge: cat_* invalidates both cat_news (/public) and cat_shop (/vary)
+    st, _h, res = admin_req("/_nolsc/api/v1/purge", "POST", {"vhost": "localhost", "prefixes": ["cat_"]})
+    assert st == 200 and res["ok"]
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "miss"
+    assert req(PROXY_PORT, "/vary", headers={"Cookie": "currency=USD"})[1]["x-nolsc-cache"] == "miss"
+
+    # Re-warm and verify POST response X-LiteSpeed-Purge auto-executes
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "hit"
+    st_p, hp, _sc, _bp = req(PROXY_PORT, "/wp-save?purge=public,tag=post-1", method="POST", body=b"x=1")
+    assert st_p == 200
+    assert "x-litespeed-purge" not in hp
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "miss"
+
+
+def test_08_stampede_and_swr():
+    print("-> [8/12] Cache stampede lock (20 concurrent misses -> 1 origin hit) & SWR...")
+    reset_all()
+
+    def fetch_slow(_i):
+        return req(PROXY_PORT, "/slow")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        results = list(ex.map(fetch_slow, range(20)))
+
+    assert all(r[0] == 200 for r in results)
+    assert origin_stats().get("slow") == 1, f"expected 1 origin hit, got {origin_stats()}"
+
+    # Stale purge -> immediate stale response + background async revalidate
+    st, _h, _res = admin_req("/_nolsc/api/v1/purge", "POST", {
+        "vhost": "localhost", "tags": ["slow-tag"], "mode": "stale"
+    })
+    assert st == 200
+    st, hs, _sc, bs = req(PROXY_PORT, "/slow")
+    assert st == 200 and hs["x-nolsc-cache"] == "stale"
+    assert "Slow render #1" in bs.decode()
+
+    # Wait briefly for background SWR timer to finish origin slow call (0.35s)
+    time.sleep(0.8)
+    st, hf, _sc, bf = req(PROXY_PORT, "/slow")
+    assert st == 200 and hf["x-nolsc-cache"] == "hit"
+    assert "Slow render #2" in bf.decode()
+
+
+def test_09_parallel_esi():
+    print("-> [9/12] Parallel ESI (public outer + public/private/nocache/remove/onerror)...")
+    reset_all()
+    t0 = time.time()
+    st, h1, _sc, b1 = req(PROXY_PORT, "/esi-page", headers={"Cookie": "PHPSESSID=userA"})
+    elapsed = time.time() - t0
+    txt1 = b1.decode()
+    assert st == 200 and h1["x-nolsc-cache"] == "miss"
+    assert "Outer #1" in txt1
+    assert "SECRET_FALLBACK" not in txt1
+    assert "ignored comment" not in txt1
+    assert "PUB_FRAG_1#1" in txt1
+    assert "PUB_FRAG_2#1" in txt1
+    assert "PRIV_FRAG_user=userA#1" in txt1
+    assert "NOCACHE_FRAG#1" in txt1
+    # Parallel fragments slept 150ms each, should complete well under 0.35s combined
+    assert elapsed < 0.35, f"ESI fragments did not run in parallel ({elapsed:.3f}s)"
+
+    # User B hits outer public cache ("Outer #1") AND public fragments ("#1"),
+    # gets User B's private fragment AND fresh nocache fragment ("#2")!
+    st, h2, _sc, b2 = req(PROXY_PORT, "/esi-page", headers={"Cookie": "PHPSESSID=userB"})
+    txt2 = b2.decode()
+    assert st == 200 and h2["x-nolsc-cache"] == "hit"
+    assert "Outer #1" in txt2
+    assert "PUB_FRAG_1#1" in txt2
+    assert "PUB_FRAG_2#1" in txt2
+    assert "PRIV_FRAG_user=userB#2" in txt2
+    assert "NOCACHE_FRAG#2" in txt2
+
+
+def test_10_php_fastcgi():
+    print("-> [10/12] Direct PHP-FPM FastCGI caching, LSCACHE_ADV_CACHE, ESI & Purge...")
+    reset_all()
+    st, h1, _sc, b1 = req(FCGI_PORT, "/hello-php")
+    assert st == 200 and h1["x-nolsc-cache"] == "miss"
+    d1 = json.loads(b1.decode())
+    assert d1["lscache_adv_cache"] == "1"
+    assert d1["http_x_lscache"] == "on,crawler,esi"
+    assert d1["render_count"] == 1
+
+    st, h2, _sc, b2 = req(FCGI_PORT, "/hello-php")
+    assert st == 200 and h2["x-nolsc-cache"] == "hit"
+    d2 = json.loads(b2.decode())
+    assert d2["render_count"] == 1  # PHP-FPM was bypassed!
+
+    # PHP POST purge trigger
+    st_p, _hp, _sc, _bp = req(FCGI_PORT, "/purge?tag=php-home", method="POST", body=b"{}")
+    assert st_p == 200
+    st, h3, _sc, b3 = req(FCGI_PORT, "/hello-php")
+    assert h3["x-nolsc-cache"] == "miss"
+    assert json.loads(b3.decode())["render_count"] == 2
+
+    # PHP FastCGI + ESI
+    st, he1, _sc, be1 = req(FCGI_PORT, "/esi-page")
+    assert st == 200 and "PHP Outer #" in be1.decode() and "PHP_DYNAMIC_HOLE#" in be1.decode()
+    st, he2, _sc, be2 = req(FCGI_PORT, "/esi-page")
+    assert st == 200 and he2["x-nolsc-cache"] == "hit"
+    assert be1.decode().split("PHP_DYNAMIC_HOLE#")[0] == be2.decode().split("PHP_DYNAMIC_HOLE#")[0]
+    assert be1.decode().split("PHP_DYNAMIC_HOLE#")[1] != be2.decode().split("PHP_DYNAMIC_HOLE#")[1]
+
+
+def test_11_crawler_metrics_and_cli():
+    print("-> [11/12] Sitemap Crawler, Prometheus /metrics, Inspector & nolsc-cli...")
+    reset_all()
+    st, _h, res = admin_req("/_nolsc/api/v1/crawler/start", "POST", {
+        "sitemap_url": "http://127.0.0.1:8080/sitemap.xml",
+        "vhost": "localhost",
+    })
+    assert st == 202 and res["ok"]
+
+    for _ in range(30):
+        st, _h, cst = admin_req("/_nolsc/api/v1/crawler/status")
+        if cst["crawler"]["status"] == "completed":
+            break
+        time.sleep(0.2)
+    assert cst["crawler"]["status"] == "completed"
+    assert cst["crawler"]["warmed"] >= 2
+
+    assert req(PROXY_PORT, "/crawl-1")[1]["x-nolsc-cache"] == "hit"
+    assert req(PROXY_PORT, "/crawl-2")[1]["x-nolsc-cache"] == "hit"
+
+    # Prometheus /metrics
+    st, _h, _sc, raw_m = req(ADMIN_PORT, "/metrics")
+    mtxt = raw_m.decode()
+    assert st == 200
+    assert "nolsc_requests_total{" in mtxt
+    assert "nolsc_storage_bytes{" in mtxt
+    assert "nolsc_purges_total{" in mtxt
+
+    # CLI check
+    cli = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../bin/nolsc-cli"))
+    out = subprocess.check_output([cli, "stats"], text=True)
+    assert '"ok":true' in out
+    insp = subprocess.check_output([cli, "inspect", "http://localhost:8080/crawl-1"], text=True)
+    assert '"validity":"fresh"' in insp
+
+
+def test_12_restart_persistence():
+    print("-> [12/12] LMDB + Disk persistence & purge epoch survival across container restart...")
+    reset_all()
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "miss"
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "hit"
+    assert req(PROXY_PORT, "/override")[1]["x-nolsc-cache"] == "miss"
+
+    # Purge /override before restart
+    admin_req("/_nolsc/api/v1/purge", "POST", {"vhost": "localhost", "tags": ["override-1"]})
+
+    compose_file = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../docker/docker-compose.yml"))
+    subprocess.check_call(["docker", "compose", "-f", compose_file, "restart", "nolsc"])
+    wait_ready()
+
+    # /public must STILL be a HIT from LMDB/disk, and /override must STILL be purged (MISS)!
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "hit"
+    assert req(PROXY_PORT, "/override")[1]["x-nolsc-cache"] == "miss"
+
+
+def main():
+    wait_ready()
+    tests = [
+        test_01_public_cache_and_304,
+        test_02_single_origin_compression_and_variants,
+        test_03_private_cache_isolation,
+        test_04_protocol_precedence_and_std_http,
+        test_05_dynamic_vary,
+        test_06_large_blob_disk_storage,
+        test_07_smart_purges_and_auth,
+        test_08_stampede_and_swr,
+        test_09_parallel_esi,
+        test_10_php_fastcgi,
+        test_11_crawler_metrics_and_cli,
+        test_12_restart_persistence,
+    ]
+    for fn in tests:
+        fn()
+    print("\nALL 12 END-TO-END INTEGRATION SUITES PASSED!")
+
+
+if __name__ == "__main__":
+    main()

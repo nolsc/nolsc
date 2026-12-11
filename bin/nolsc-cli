@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NOLSC_ADMIN_URL="${NOLSC_ADMIN_URL:-http://127.0.0.1:9080}"
+NOLSC_ADMIN_TOKEN="${NOLSC_ADMIN_TOKEN:-nolsc-dev-admin-token}"
+
+usage() {
+  cat <<EOF
+nolsc-cli — Control plane CLI for nolsc OpenResty/Rust Cache
+
+Usage:
+  nolsc-cli health
+  nolsc-cli stats
+  nolsc-cli purge [--vhost HOST] [--stale] (--tag TAG | --prefix PREF | --url PATH | --all)
+  nolsc-cli inspect <URL> [--vhost HOST]
+  nolsc-cli crawler start <SITEMAP_URL> [--vhost HOST]
+  nolsc-cli crawler stop
+  nolsc-cli crawler status
+
+Env:
+  NOLSC_ADMIN_URL    (default: http://127.0.0.1:9080)
+  NOLSC_ADMIN_TOKEN  (default: nolsc-dev-admin-token)
+EOF
+}
+
+call_api() {
+  local method="$1"
+  local path="$2"
+  local body="${3:-}"
+  if [ -n "$body" ]; then
+    curl -fsS -X "$method" \
+      -H "Authorization: Bearer ${NOLSC_ADMIN_TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "$body" \
+      "${NOLSC_ADMIN_URL}${path}"
+  else
+    curl -fsS -X "$method" \
+      -H "Authorization: Bearer ${NOLSC_ADMIN_TOKEN}" \
+      "${NOLSC_ADMIN_URL}${path}"
+  fi
+  echo ""
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  health)
+    curl -fsS "${NOLSC_ADMIN_URL}/_nolsc/api/v1/health"
+    echo ""
+    ;;
+  stats)
+    call_api GET "/_nolsc/api/v1/stats"
+    ;;
+  purge)
+    vhost="localhost"
+    mode="hard"
+    kind=""
+    target=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --vhost) vhost="$2"; shift 2 ;;
+        --stale) mode="stale"; shift ;;
+        --tag) kind="tags"; target="$2"; shift 2 ;;
+        --prefix) kind="prefixes"; target="$2"; shift 2 ;;
+        --url) kind="urls"; target="$2"; shift 2 ;;
+        --all) kind="all"; shift ;;
+        *) echo "Unknown arg: $1" >&2; exit 1 ;;
+      esac
+    done
+    if [ "$kind" = "all" ]; then
+      payload="{\"vhost\":\"${vhost}\",\"mode\":\"${mode}\",\"all\":true}"
+    elif [ -n "$kind" ] && [ -n "$target" ]; then
+      payload="{\"vhost\":\"${vhost}\",\"mode\":\"${mode}\",\"${kind}\":[\"${target}\"]}"
+    else
+      echo "Missing purge target" >&2; exit 1
+    fi
+    call_api POST "/_nolsc/api/v1/purge" "$payload"
+    ;;
+  inspect)
+    url="${1:-/}"
+    shift || true
+    vhost=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --vhost) vhost="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    enc_url="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$url" 2>/dev/null || echo "$url")"
+    qs="url=${enc_url}"
+    [ -n "$vhost" ] && qs="${qs}&vhost=${vhost}"
+    call_api GET "/_nolsc/api/v1/inspect?${qs}"
+    ;;
+  crawler)
+    sub="${1:-status}"
+    shift || true
+    case "$sub" in
+      start)
+        sm="${1:-}"
+        shift || true
+        vhost="localhost"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --vhost) vhost="$2"; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        [ -z "$sm" ] && { echo "Missing sitemap URL" >&2; exit 1; }
+        call_api POST "/_nolsc/api/v1/crawler/start" "{\"sitemap_url\":\"${sm}\",\"vhost\":\"${vhost}\"}"
+        ;;
+      stop)
+        call_api POST "/_nolsc/api/v1/crawler/stop" "{}"
+        ;;
+      status)
+        call_api GET "/_nolsc/api/v1/crawler/status"
+        ;;
+      *)
+        usage; exit 1
+        ;;
+    esac
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac
