@@ -1,5 +1,5 @@
 # Optional Alpine (musl) multi-stage build
-FROM rust:1.88-alpine AS rust-builder
+FROM rust:1.100-alpine AS rust-builder
 
 RUN apk add --no-cache musl-dev gcc make
 
@@ -15,7 +15,7 @@ RUN cargo build --workspace --release && \
     cp /build/rust/target/release/libnolsc_esi.so /out/ && \
     cp /build/rust/target/release/libnolsc_compress.so /out/
 
-FROM openresty/openresty:1.25.3.2-0-alpine-fat
+FROM openresty/openresty:1.31-alpine-fat
 
 RUN apk add --no-cache libgcc bash curl python3 && \
     mkdir -p /usr/local/nolsc/lib /usr/local/nolsc/lua /usr/local/nolsc/conf /usr/local/nolsc/admin-ui /usr/local/nolsc/bin /var/cache/nolsc && \

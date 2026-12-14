@@ -47,7 +47,7 @@ This file documents the approved architecture, design decisions, invariants, rep
 ### 2.7 Dual Upstream & Dual Container Targets
 - **Upstreams**: Both HTTP Reverse Proxy (`proxy_pass` on `:8080`) and PHP-FPM FastCGI (`fastcgi_pass` on `:8081`).
 - **Dockerfiles**:
-  - `docker/openresty/Dockerfile.bookworm` (default glibc build: `rust:1.88-bookworm` → `openresty/openresty:1.25.3.2-0-bookworm-fat`).
+  - `docker/openresty/Dockerfile.bookworm` (default glibc build: `rust:1.100-bookworm` → `openresty/openresty:1.31-bookworm-fat` (minor-version tags, no patch pins; no trixie-fat OpenResty tag exists so Bookworm stays)).
   - `docker/openresty/Dockerfile.alpine` (optional musl build using `RUSTFLAGS="-C target-feature=-crt-static"` so LuaJIT `ffi.load` works cleanly).
 
 ---
@@ -60,7 +60,7 @@ This file documents the approved architecture, design decisions, invariants, rep
 4. **SWR Background Revalidation in Timers**: `ngx.location.capture` is forbidden inside `ngx.timer.at`. Background SWR revalidation uses `nolsc.util.http_client` against `127.0.0.1:<loopback_port>` with `X-NoLSC-Revalidate: <internal_secret>`. Never forward a duplicate lowercase `host` header alongside `Host`.
 5. **ESI Subrequests Stay Uncompressed**: Internal ESI subrequests (`is_esi_subrequest == true`) must always return uncompressed bytes (`identity`); only the outermost client response is compressed.
 6. **Nginx Include Paths & `$is_args`**: Custom `conf/nginx.conf` outside OpenResty's default prefix must include `/usr/local/openresty/nginx/conf/mime.types` and `/usr/local/openresty/nginx/conf/fastcgi_params` via absolute paths. Pass query strings into `/_nolsc_origin_capture` via `ngx.location.capture(..., { args = req.args })` so `$is_args$args` evaluates cleanly.
-7. **Matching glibc / Rust Version**: `jobserver@0.1.35` (via `cc`/`lmdb-master-sys`) requires `rustc >= 1.85`; use `rust:1.88-bookworm` matching Debian Bookworm OpenResty runtime.
+7. **Matching glibc / Rust Version**: `jobserver@0.1.35` (via `cc`/`lmdb-master-sys`) requires `rustc >= 1.85`; use `rust:1.100-bookworm` (minor pin, latest patch of that minor) matching Debian Bookworm OpenResty runtime — do not pin patch versions unless a bug requires it.
 
 ---
 
