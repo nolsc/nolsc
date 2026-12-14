@@ -430,7 +430,10 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
         local seq = storage:next_seq() or 1
         local meta = {
             status = res.status,
-            headers = str.headers_to_pairs(raw_hdrs),
+            -- Public entries: never persist origin Set-Cookie (it would be
+            -- replayed to every HIT client). The MISS response still forwards
+            -- cookies to the originating client via the unfiltered pairs.
+            headers = str.headers_to_pairs(raw_hdrs, { skip_set_cookie = (scope_str == "public") }),
             vhost = parts.vhost,
             scope = scope_str,
             url_key = parts.url_key,

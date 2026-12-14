@@ -107,16 +107,21 @@ function M.normalize_headers_map(raw_headers)
     return map
 end
 
-function M.headers_to_pairs(raw_headers)
+function M.headers_to_pairs(raw_headers, opts)
     local list = {}
     if not raw_headers then return list end
+    local skip_set_cookie = opts and opts.skip_set_cookie or false
     for k, v in pairs(raw_headers) do
-        if type(v) == "table" then
-            for _, item in ipairs(v) do
-                list[#list + 1] = { tostring(k), tostring(item) }
+        -- skip_set_cookie: public cache entries must not store/replay origin
+        -- Set-Cookie to other clients; only used when persisting public entries.
+        if not (skip_set_cookie and string.lower(tostring(k)) == "set-cookie") then
+            if type(v) == "table" then
+                for _, item in ipairs(v) do
+                    list[#list + 1] = { tostring(k), tostring(item) }
+                end
+            else
+                list[#list + 1] = { tostring(k), tostring(v) }
             end
-        else
-            list[#list + 1] = { tostring(k), tostring(v) }
         end
     end
     table.sort(list, function(a, b)

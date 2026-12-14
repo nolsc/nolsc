@@ -151,6 +151,18 @@ do
     local signed = key_mod.sign_priv_id("abcd1234", cfg.hmac_secret)
     assert_eq(key_mod.verify_priv_cookie(signed, cfg.hmac_secret), "abcd1234")
     assert_eq(key_mod.verify_priv_cookie("abcd1234.deadbeef", cfg.hmac_secret), nil)
+
+    -- headers_to_pairs skip_set_cookie: public storage must drop Set-Cookie
+    -- (any casing, single or array values); default keeps everything.
+    local hdrs = {
+        ["Content-Type"] = "text/html",
+        ["Set-Cookie"] = { "a=1; Path=/", "b=2; Path=/" },
+        ["set-cookie"] = "c=3; Path=/",
+    }
+    assert_eq(#str.headers_to_pairs(hdrs), 4)
+    local filtered = str.headers_to_pairs(hdrs, { skip_set_cookie = true })
+    assert_eq(#filtered, 1)
+    assert_eq(filtered[1][1], "Content-Type")
 end
 
 print("[7/7] Testing XML sitemap & sitemapindex parser...")
