@@ -61,6 +61,15 @@ function M.parse(header_val)
                 elseif tok:sub(1, 1) == "/" then
                     has_explicit_target = true
                     targets[#targets + 1] = { kind = "url", target = tok }
+                elseif tok ~= "" then
+                    -- Bare token: tag in LSWS grammar (stock LSCache plugins
+                    -- send "public,tag1,tag2" without the tag= prefix).
+                    has_explicit_target = true
+                    if tok:sub(-1) == "*" then
+                        targets[#targets + 1] = { kind = "prefix", target = tok:sub(1, -2) }
+                    else
+                        targets[#targets + 1] = { kind = "tag", target = tok }
+                    end
                 end
             end
 

@@ -310,6 +310,10 @@ local function capture_from_origin(req, cfg, cond_meta)
         vars = {
             nolsc_cap_uri = req.uri,
             nolsc_cap_args = req.args or "",
+            -- Original Host header (with port) for the capture locations:
+            -- the subrequest otherwise loses the port and origin apps such
+            -- as WordPress canonical-redirect to WP_HOME (host:port) in a loop.
+            nolsc_cap_host = req.headers["host"] or req.host,
         },
         always_forward_body = false,
     })
@@ -384,10 +388,16 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
         end
     end
 
-    -- Execute any X-LiteSpeed-Purge / X-NoLSC-Purge headers returned by origin immediately
-    if parsed.purge_header then
+    -- Execute any X-LiteSpeed-Purge{,2} / X-NoLSC-Purge{,2} headers returned by origin immediately
+    -- (stock LSCache plugins deliver purges, incl. Purge2 queues, as response headers)
+    if parsed.purge_header or parsed.purge2_header then
         local pscope = priv_session and priv_session.scope or nil
-        purger.execute_header(storage, parts.vhost, parsed.purge_header, pscope, now_ts)
+        if parsed.purge_header then
+            purger.execute_header(storage, parts.vhost, parsed.purge_header, pscope, now_ts)
+        end
+        if parsed.purge2_header then
+            purger.execute_header(storage, parts.vhost, parsed.purge2_header, pscope, now_ts)
+        end
     end
 
     local plain_body = compression.decode_origin_body(res.body or "", parsed.headers["content-encoding"], cfg)
@@ -665,14 +675,22 @@ function M.handle_bypass_headers(ctx)
     local host = str.lower(ngx.var.host or ngx.var.http_host or "localhost")
     local cfg = config_mod.for_vhost(host)
     local purge_hdr = ngx.header["X-NoLSC-Purge"] or ngx.header["X-LiteSpeed-Purge"]
-    if purge_hdr and purge_hdr ~= "" then
+    local purge2_hdr = ngx.header["X-NoLSC-Purge2"] or ngx.header["X-LiteSpeed-Purge2"]
+    if (purge_hdr and purge_hdr ~= "") or (purge2_hdr and purge2_hdr ~= "") then
         local cookies_map = str.parse_cookies(ngx.var.http_cookie)
         local pscope = key_mod.resolve_private_session(cookies_map, cfg).scope
-        purger.execute_header(ctx.storage, host, purge_hdr, pscope, ngx.time())
+        if purge_hdr and purge_hdr ~= "" then
+            purger.execute_header(ctx.storage, host, purge_hdr, pscope, ngx.time())
+        end
+        if purge2_hdr and purge2_hdr ~= "" then
+            purger.execute_header(ctx.storage, host, purge2_hdr, pscope, ngx.time())
+        end
     end
     if not (cfg.cache and cfg.cache.debug_headers) then
         ngx.header["X-LiteSpeed-Purge"] = nil
         ngx.header["X-NoLSC-Purge"] = nil
+        ngx.header["X-LiteSpeed-Purge2"] = nil
+        ngx.header["X-NoLSC-Purge2"] = nil
         ngx.header["X-LiteSpeed-Tag"] = nil
         ngx.header["X-NoLSC-Tag"] = nil
         ngx.header["X-LiteSpeed-Vary"] = nil

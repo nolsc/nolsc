@@ -221,6 +221,7 @@ function M.parse_response(raw_headers, now_ts)
         content_type = h["content-type"],
         set_cookie = raw_headers and (raw_headers["Set-Cookie"] or raw_headers["set-cookie"]) or nil,
         purge_header = h["x-nolsc-purge"] or h["x-litespeed-purge"],
+        purge2_header = h["x-nolsc-purge2"] or h["x-litespeed-purge2"],
     }
 end
 

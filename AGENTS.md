@@ -61,6 +61,7 @@ This file documents the approved architecture, design decisions, invariants, rep
 5. **ESI Subrequests Stay Uncompressed**: Internal ESI subrequests (`is_esi_subrequest == true`) must always return uncompressed bytes (`identity`); only the outermost client response is compressed.
 6. **Nginx Include Paths & `$is_args`**: Custom `conf/nginx.conf` outside OpenResty's default prefix must include `/usr/local/openresty/nginx/conf/mime.types` and `/usr/local/openresty/nginx/conf/fastcgi_params` via absolute paths. Pass query strings into `/_nolsc_origin_capture` via `ngx.location.capture(..., { args = req.args })` so `$is_args$args` evaluates cleanly.
 7. **Matching glibc / Rust Version**: `jobserver@0.1.35` (via `cc`/`lmdb-master-sys`) requires `rustc >= 1.85`; use `rust:1.100-bookworm` (minor pin, latest patch of that minor) matching Debian Bookworm OpenResty runtime — do not pin patch versions unless a bug requires it.
+8. **Stock LSCache Plugin Compatibility (drop-in, no companion plugin)**: NoLSC must satisfy CMS LiteSpeed modules unmodified (verified against LSCache WP plugin 7.9.5): FastCGI `HTTP_X_LSCACHE=on,crawler,esi` + `LSCACHE_ADV_CACHE=1` + `LSCACHE_VARY_COOKIE=_lscache_vary` (proxy capture must also send `X-LSCACHE` or the plugin detects `NONE` and disables caching); `SCRIPT_NAME=/index.php` for non-`.php` URIs and original `Host` (with port) forwarded via `nolsc_cap_host` capture var, otherwise WordPress canonical-redirects `/`→`/`; purges arrive as response headers incl. `X-LiteSpeed-Purge2` with **bare tags** (`public,fc6_F,…`, trailing `*` = prefix) — parser must handle both files' execution + stripping.
 
 ---
 
@@ -83,9 +84,8 @@ This file documents the approved architecture, design decisions, invariants, rep
 | `conf/` | `nginx.conf`, `nolsc.config.lua`, `vhosts/{proxy,fastcgi,admin}.conf` |
 | `admin-ui/index.html` | Zero-build single-page Admin Dashboard |
 | `bin/nolsc-cli` | Portable Bash + `curl` CLI for health, stats, purge, inspect, and crawler |
-| `plugins/wordpress/nolsc-cache/` | Companion WordPress & WooCommerce plugin (headers, tags, `_lscache_vary`, auto-purge, ESI, admin UI) |
 | `docker/` | `Dockerfile.bookworm`, `Dockerfile.alpine`, `docker-compose.yml`, `mock-origin/`, `php-app/` |
-| `tests/` | Rust unit tests (`cargo test`), LuaJIT unit tests (`tests/unit/run_all.lua`), 12-suite Python E2E (`tests/integration/test_e2e.py`), WP PHP unit tests (`tests/wordpress/run_tests.php`) |
+| `tests/` | Rust unit tests (`cargo test`), LuaJIT unit tests (`tests/unit/run_all.lua`), 12-suite Python E2E (`tests/integration/test_e2e.py`) |
 
 ---
 
@@ -104,9 +104,6 @@ make test-lua
 # 4. 12-suite E2E integration tests (proxy, FastCGI, ESI, compression, SWR, stampede, crawler, restart persistence)
 make test-e2e
 
-# 5. WordPress plugin PHP 8.3 lint & stub unit tests
-make test-wp
-
-# 6. Optional Alpine musl image build & LuaJIT FFI smoke test
+# 5. Optional Alpine musl image build & LuaJIT FFI smoke test
 make test-alpine
 ```

@@ -29,8 +29,6 @@ services:
     image: php:8.3-fpm-alpine
     volumes:
       - ./php-app:/var/www/html:ro
-      - ../plugins/wordpress/nolsc-cache:/var/www/nolsc-plugin:ro
-      - ../tests/wordpress:/var/www/tests/wordpress:ro
 
 volumes:
   nolsc_cache_data:

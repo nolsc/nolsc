@@ -233,6 +233,14 @@ def test_07_smart_purges_and_auth():
     assert "x-litespeed-purge" not in hp
     assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "miss"
 
+    # Stock LSCache plugins (7.x) also deliver purges via X-LiteSpeed-Purge2:
+    # must execute like Purge and be stripped from the client response.
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "hit"
+    st_p, hp, _sc, _bp = req(PROXY_PORT, "/wp-save?purge2=public,tag=post-1", method="POST", body=b"x=1")
+    assert st_p == 200
+    assert "x-litespeed-purge2" not in hp
+    assert req(PROXY_PORT, "/public")[1]["x-nolsc-cache"] == "miss"
+
 
 def test_08_stampede_and_swr():
     print("-> [8/12] Cache stampede lock (20 concurrent misses -> 1 origin hit) & SWR...")

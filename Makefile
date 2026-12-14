@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f docker/docker-compose.yml
 
-.PHONY: up down build logs test-rust test-lua test-e2e test-wp test-alpine test-all
+.PHONY: up down build logs test-rust test-lua test-e2e test-alpine test-all
 
 up:
 	$(COMPOSE) up -d --build
@@ -24,12 +24,8 @@ test-lua:
 test-e2e:
 	python3 tests/integration/test_e2e.py
 
-test-wp:
-	$(COMPOSE) exec -T php-fpm sh -c 'find /var/www/nolsc-plugin -name "*.php" -exec php -l {} +'
-	$(COMPOSE) exec -T php-fpm php /var/www/tests/wordpress/run_tests.php
-
 test-alpine:
 	docker build -f docker/openresty/Dockerfile.alpine -t nolsc-alpine .
 	docker run --rm nolsc-alpine resty -I /usr/local/nolsc/lua /usr/local/nolsc/tests/unit/run_all.lua
 
-test-all: test-rust up test-lua test-e2e test-wp test-alpine
+test-all: test-rust up test-lua test-e2e test-alpine

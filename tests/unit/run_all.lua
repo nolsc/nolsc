@@ -125,6 +125,13 @@ do
     assert_eq(p2.swr, 45)
     assert_eq(#p2.tags, 2)
     assert_eq(p2.vary.headers[1], "accept-language")
+
+    -- Stock LSCache plugins also deliver purges via X-LiteSpeed-Purge2
+    local p3 = parser.parse_response({
+        ["X-LiteSpeed-Purge2"] = "public,tag=post-1",
+    }, 1000)
+    assert_eq(p3.purge2_header, "public,tag=post-1")
+    assert_eq(p3.purge_header, nil)
 end
 
 print("[5/7] Testing X-LiteSpeed-Purge multi-command parser...")
@@ -140,6 +147,15 @@ do
     assert_eq(cmds[3].kind, "all")
     assert_eq(cmds[4].kind, "url")
     assert_eq(cmds[4].target, "/about")
+
+    -- Stock LSCache plugin format: bare tags, no tag= prefix
+    local pcmds = purge_parser.parse("public,fc6_F,fc6_H,cat_*")
+    assert_eq(#pcmds, 3)
+    assert_eq(pcmds[1].kind, "tag")
+    assert_eq(pcmds[1].target, "fc6_F")
+    assert_eq(pcmds[2].target, "fc6_H")
+    assert_eq(pcmds[3].kind, "prefix")
+    assert_eq(pcmds[3].target, "cat_")
 end
 
 print("[6/7] Testing key canonicalization, Vary & HMAC private session...")

@@ -1,8 +1,0 @@
-# PHP / Composer / WordPress Plugin Packaging
-vendor/
-composer.phar
-.phpunit.cache/
-.phpunit.result.cache
-debug.log
-*.zip
-node_modules/

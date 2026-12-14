@@ -248,10 +248,13 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/wp-save":
             qs = parse_qs(parsed.query)
             purge_expr = qs.get("purge", ["public,tag=post-1"])[0]
-            self._send(200, '{"saved":true}', {
+            hdrs = {
                 "Content-Type": "application/json",
                 "X-LiteSpeed-Purge": purge_expr,
-            })
+            }
+            if "purge2" in qs:
+                hdrs["X-LiteSpeed-Purge2"] = qs["purge2"][0]
+            self._send(200, '{"saved":true}', hdrs)
             return
         self._send(200, '{"ok":true}', {"Content-Type": "application/json"})
 
