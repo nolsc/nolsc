@@ -183,6 +183,28 @@ do
     assert_eq(pcmds[2].target, "fc6_H")
     assert_eq(pcmds[3].kind, "prefix")
     assert_eq(pcmds[3].target, "cat_")
+
+    -- Purger vhost normalization: "host:port" must match meta.vhost ($host,
+    -- port stripped) or the epoch purge silently no-ops.
+    local purger = require("nolsc.core.purger")
+    local seen = {}
+    local fake = {}
+    for _, m in ipairs({ "purge_all", "purge_tag", "purge_prefix", "purge_url" }) do
+        fake[m] = function(_, vhost, _scope, _target, _mode, _now)
+            seen.vhost = vhost
+            return 1
+        end
+    end
+    -- purge_all signature is (vhost, scope, mode, now): capture 2nd arg too
+    fake.purge_all = function(_, vhost) seen.vhost = vhost return 1 end
+    purger.execute_commands(fake, "example.com:8080", { { kind = "all", target = "" } }, nil, 1000)
+    assert_eq(seen.vhost, "example.com")
+    purger.execute_commands(fake, "example.com", { { kind = "all", target = "" } }, nil, 1000)
+    assert_eq(seen.vhost, "example.com")
+    purger.execute_commands(fake, "[2001:db8::1]:8443", { { kind = "all", target = "" } }, nil, 1000)
+    assert_eq(seen.vhost, "[2001:db8::1]")
+    purger.execute_commands(fake, "localhost", { { kind = "all", target = "" } }, nil, 1000)
+    assert_eq(seen.vhost, "localhost")
 end
 
 progress("Testing key canonicalization, Vary & HMAC private session")

@@ -3,10 +3,20 @@ local metrics = require("nolsc.observability.metrics")
 
 local M = {}
 
+-- Entry meta.vhost comes from $host (lowercased, port stripped), so purge
+-- callers passing "host:port" (admin API, CLI defaults) must be normalized
+-- or the epoch key silently mismatches and the purge is a no-op.
+local function normalize_vhost(vhost)
+    local v = tostring(vhost or "")
+    local stripped = v:gsub("^([^:]+):%d+$", "%1"):gsub("^(%[[^%]]+%]):%d+$", "%1")
+    return stripped
+end
+
 function M.execute_commands(storage, vhost, cmds, private_scope, now_ts)
     if not cmds or #cmds == 0 then
         return 0
     end
+    vhost = normalize_vhost(vhost)
     now_ts = now_ts or ngx.time()
     local count = 0
     for _, cmd in ipairs(cmds) do
