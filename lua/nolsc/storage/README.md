@@ -1,6 +1,6 @@
-# Pluggable Storage Architecture (`nolsc`)
+# Pluggable Storage Architecture (`NoLSC`)
 
-`nolsc` uses a **dual-layer storage abstraction** so backends can be implemented either in **non-blocking Lua (OpenResty cosockets)** or in **native Rust (`StorageBackend` trait)**:
+`NoLSC` uses a **dual-layer storage abstraction** so backends can be implemented either in **non-blocking Lua (OpenResty cosockets)** or in **native Rust (`StorageBackend` trait)**:
 
 1. **High-Level Lua `StorageAdapter` (`lua/nolsc/storage/interface.lua`)**
    - Ideal for network/distributed stores (`redis`, `valkey`, `memcached`, `s3`, `http`) using `resty.redis` or cosockets without blocking Nginx worker threads.

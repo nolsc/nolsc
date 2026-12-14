@@ -50,7 +50,7 @@ end
 
 progress("Testing Rust libnolsc_compress.so via LuaJIT FFI")
 do
-    local payload = string.rep("Hello nolsc compression FFI! ", 40)
+    local payload = string.rep("Hello NoLSC compression FFI! ", 40)
     for _, algo in ipairs({ "identity", "gzip", "br", "zstd" }) do
         local c, cerr = compress_ffi.compress(algo, payload, 4, lib_dir)
         assert_true(c ~= nil, "compress failed for " .. algo .. ": " .. tostring(cerr))

@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn test_roundtrip_all_algos() {
-        let payload = b"<html><body>Hello nolsc! Repeated text for compression ratio. ".repeat(32);
+        let payload = b"<html><body>Hello NoLSC! Repeated text for compression ratio. ".repeat(32);
         for algo in [ALGO_IDENTITY, ALGO_GZIP, ALGO_BR, ALGO_ZSTD] {
             let compressed = compress_bytes(algo, 4, &payload).expect("compress");
             if algo != ALGO_IDENTITY {

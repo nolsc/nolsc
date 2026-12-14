@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end integration test suite for nolsc (HTTP Proxy :8080, FastCGI :8081, Admin :9080)."""
+"""End-to-end integration test suite for NoLSC (HTTP Proxy :8080, FastCGI :8081, Admin :9080)."""
 import concurrent.futures
 import gzip
 import http.client
@@ -70,7 +70,7 @@ def wait_ready():
         except Exception:
             pass
         time.sleep(0.5)
-    raise RuntimeError("nolsc did not become healthy in time")
+    raise RuntimeError("NoLSC did not become healthy in time")
 
 
 def test_01_public_cache_and_304():

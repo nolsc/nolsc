@@ -1,4 +1,4 @@
--- Central configuration for nolsc OpenResty + Rust page cache
+-- Central configuration for NoLSC OpenResty + Rust page cache
 local function env_or(name, fallback)
     local v = os.getenv(name)
     if v and v ~= "" then return v end

@@ -1,6 +1,6 @@
-# `nolsc` — OpenResty + Rust Server-Side Page Cache
+# `NoLSC` — OpenResty + Rust Server-Side Page Cache
 
-**`nolsc`** is a high-performance, server-side page caching engine built on **OpenResty (Nginx + LuaJIT)** and a modular **Rust FFI** core, designed as a complete drop-in alternative to **LiteSpeed Cache (LSCache)**.
+**`NoLSC`** (Not only LiteSpeed Cache) is a high-performance, server-side page caching engine built on **OpenResty (Nginx + LuaJIT)** and a modular **Rust FFI** core, designed as a complete drop-in alternative to **LiteSpeed Cache (LSCache)**.
 
 ## Architecture Highlights
 

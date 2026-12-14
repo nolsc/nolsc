@@ -108,13 +108,13 @@ mod tests {
 
     #[test]
     fn test_buf_roundtrip_and_free() {
-        let data = b"hello nolsc".to_vec();
+        let data = b"hello NoLSC".to_vec();
         let buf = buf_from_vec(data);
         assert_eq!(buf.len, 11);
         assert!(!buf.ptr.is_null());
         unsafe {
             let s = std::slice::from_raw_parts(buf.ptr, buf.len);
-            assert_eq!(s, b"hello nolsc");
+            assert_eq!(s, b"hello NoLSC");
             free_buf(buf);
         }
     }

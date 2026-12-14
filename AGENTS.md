@@ -1,12 +1,12 @@
-# `AGENTS.md` — Architecture & Engineering Guide for `nolsc`
+# `AGENTS.md` — Architecture & Engineering Guide for `NoLSC`
 
-This file documents the approved architecture, design decisions, invariants, repository layout, and build/test workflows for **`nolsc`**.
+This file documents the approved architecture, design decisions, invariants, repository layout, and build/test workflows for **`NoLSC`**.
 
 ---
 
 ## 1. Project Overview
 
-**`nolsc`** (No LiteSpeed Cache) is a server-side page caching system built on **OpenResty (Nginx + LuaJIT)** with performance-critical data-plane components written in **Rust** and exposed to Lua via **LuaJIT FFI** (`cdylib` shared libraries). It serves as a complete drop-in alternative to **LiteSpeed Cache (LSCache)** while also supporting standard HTTP caching semantics.
+**`NoLSC`** (Not only LiteSpeed Cache) is a server-side page caching system built on **OpenResty (Nginx + LuaJIT)** with performance-critical data-plane components written in **Rust** and exposed to Lua via **LuaJIT FFI** (`cdylib` shared libraries). It serves as a complete drop-in alternative to **LiteSpeed Cache (LSCache)** while also supporting standard HTTP caching semantics.
 
 ---
 

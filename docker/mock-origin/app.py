@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic mock origin server for nolsc E2E integration testing."""
+"""Deterministic mock origin server for NoLSC E2E integration testing."""
 import gzip
 import hashlib
 import json

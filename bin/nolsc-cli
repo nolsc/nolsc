@@ -6,7 +6,7 @@ NOLSC_ADMIN_TOKEN="${NOLSC_ADMIN_TOKEN:-nolsc-dev-admin-token}"
 
 usage() {
   cat <<EOF
-nolsc-cli — Control plane CLI for nolsc OpenResty/Rust Cache
+nolsc-cli — Control plane CLI for NoLSC OpenResty/Rust Cache
 
 Usage:
   nolsc-cli health
