@@ -85,7 +85,7 @@ This file documents the approved architecture, design decisions, invariants, rep
 | `admin-ui/index.html` | Zero-build single-page Admin Dashboard |
 | `bin/nolsc-cli` | Portable Bash + `curl` CLI for health, stats, purge, inspect, and crawler |
 | `docker/` | `Dockerfile.bookworm`, `Dockerfile.alpine`, `docker-compose.yml`, `mock-origin/`, `php-app/` |
-| `tests/` | Rust unit tests (`cargo test`), LuaJIT unit tests (`tests/unit/run_all.lua`), 12-suite Python E2E (`tests/integration/test_e2e.py`) |
+| `tests/` | Rust unit tests (`cargo test`), LuaJIT unit tests (`tests/unit/run_all.lua`, incl. [8/8] storage-backend actions for lmdb_disk+memory), 12-suite Python E2E (`tests/integration/test_e2e.py`), storage load test (`tests/load/storage_load.lua`, `make load-storage`) |
 
 ---
 

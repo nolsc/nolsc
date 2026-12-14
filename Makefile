@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f docker/docker-compose.yml
 
-.PHONY: up down build logs test-rust test-lua test-e2e test-alpine test-all
+.PHONY: up down build logs test-rust test-lua test-e2e test-alpine test-all load-storage
 
 up:
 	$(COMPOSE) up -d --build
@@ -29,3 +29,9 @@ test-alpine:
 	docker run --rm nolsc-alpine resty -I /usr/local/nolsc/lua /usr/local/nolsc/tests/unit/run_all.lua
 
 test-all: test-rust up test-lua test-e2e test-alpine
+
+# Storage backend load test (requires `make up` first).
+#   make load-storage                                   # lmdb_disk, 20k ops
+#   LOAD_BACKEND=memory LOAD_OPS=50000 make load-storage
+load-storage:
+	$(COMPOSE) exec -T nolsc sh -c 'LOAD_BACKEND=$${LOAD_BACKEND:-lmdb_disk} LOAD_OPS=$${LOAD_OPS:-20000} LOAD_KEYSPACE=$${LOAD_KEYSPACE:-1000} LOAD_BODY_BYTES=$${LOAD_BODY_BYTES:-4096} resty -I /usr/local/nolsc/lua /usr/local/nolsc/tests/load/storage_load.lua'

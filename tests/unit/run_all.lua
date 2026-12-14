@@ -21,7 +21,34 @@ local function assert_true(v, msg)
     end
 end
 
-print("[1/7] Testing Rust libnolsc_compress.so via LuaJIT FFI...")
+-- Progress reporting: call progress(label) at the start of each suite; the
+-- previous suite's completion (with elapsed time) is reported on the next
+-- call, and progress_done() flushes the last suite + total.
+local SUITE_TOTAL = 8
+local suite_no = 0
+local suite_label = nil
+local suite_started = os.clock()
+local run_started = suite_started
+
+local function progress(label)
+    if suite_label then
+        print(string.format("[%d/%d] %s ... ok (%.3fs)", suite_no, SUITE_TOTAL, suite_label, os.clock() - suite_started))
+    end
+    suite_no = suite_no + 1
+    suite_label = label
+    suite_started = os.clock()
+    print(string.format("[%d/%d] %s...", suite_no, SUITE_TOTAL, label))
+end
+
+local function progress_done()
+    if suite_label then
+        print(string.format("[%d/%d] %s ... ok (%.3fs)", suite_no, SUITE_TOTAL, suite_label, os.clock() - suite_started))
+        suite_label = nil
+    end
+    print(string.format("ALL %d LUAJIT FFI & UNIT TESTS PASSED! (total %.3fs)", suite_no, os.clock() - run_started))
+end
+
+progress("Testing Rust libnolsc_compress.so via LuaJIT FFI")
 do
     local payload = string.rep("Hello nolsc compression FFI! ", 40)
     for _, algo in ipairs({ "identity", "gzip", "br", "zstd" }) do
@@ -33,7 +60,7 @@ do
     end
 end
 
-print("[2/7] Testing Rust libnolsc_esi.so via LuaJIT FFI...")
+progress("Testing Rust libnolsc_esi.so via LuaJIT FFI")
 do
     local html = 'A<!--esi <esi:include src="/frag?x=1" cache-control="private,max-age=30" ttl="30" onerror="continue" /> --><esi:remove>DROP</esi:remove>B'
     local plan, err = esi_ffi.parse(html, lib_dir)
@@ -51,7 +78,7 @@ do
     assert_true(found_include, "expected include segment")
 end
 
-print("[3/7] Testing Rust libnolsc_storage.so via StorageAdapter interface...")
+progress("Testing Rust libnolsc_storage.so via StorageAdapter interface")
 do
     local tmp_dir = "/tmp/nolsc_lua_unit_" .. tostring(ngx.worker.pid()) .. "_" .. tostring(os.time())
     os.execute("rm -rf " .. tmp_dir .. " && mkdir -p " .. tmp_dir)
@@ -101,7 +128,7 @@ do
     os.execute("rm -rf " .. tmp_dir)
 end
 
-print("[4/7] Testing LiteSpeed + RFC 9111 protocol parser & precedence...")
+progress("Testing LiteSpeed + RFC 9111 protocol parser & precedence")
 do
     local p1 = parser.parse_response({
         ["Cache-Control"] = "no-store, max-age=0",
@@ -134,7 +161,7 @@ do
     assert_eq(p3.purge_header, nil)
 end
 
-print("[5/7] Testing X-LiteSpeed-Purge multi-command parser...")
+progress("Testing X-LiteSpeed-Purge multi-command parser")
 do
     local cmds = purge_parser.parse("public,stale,tag=post-1,tag=cat_*; private,*; /about")
     assert_eq(#cmds, 4)
@@ -158,7 +185,7 @@ do
     assert_eq(pcmds[3].target, "cat_")
 end
 
-print("[6/7] Testing key canonicalization, Vary & HMAC private session...")
+progress("Testing key canonicalization, Vary & HMAC private session")
 do
     local cfg = require("nolsc.config").defaults()
     local q = str.canonical_query("z=2&utm_source=x&fbclid=9&a=1", cfg.cache.strip_query_prefixes)
@@ -181,7 +208,7 @@ do
     assert_eq(filtered[1][1], "Content-Type")
 end
 
-print("[7/7] Testing XML sitemap & sitemapindex parser...")
+progress("Testing XML sitemap & sitemapindex parser")
 do
     local sm = sitemap.parse([[<urlset><url><loc>http://localhost:8080/a&amp;b=1</loc></url></urlset>]])
     assert_eq(sm.urls[1], "http://localhost:8080/a&b=1")
@@ -189,4 +216,157 @@ do
     assert_eq(idx.sitemaps[1], "http://localhost:8080/s1.xml")
 end
 
-print("ALL LUAJIT FFI & UNIT TESTS PASSED!")
+progress("Testing storage backend actions (lmdb_disk + memory)")
+do
+    local cjson = require("cjson")
+    local function cjson_empty_array()
+        return cjson.empty_array
+    end
+
+    local function mkmeta(seq, url_key, tags, created_at, ttl, swr, sie)
+        return {
+            status = 200,
+            headers = { { "content-type", "text/html" } },
+            vhost = "example.com",
+            scope = "public",
+            url_key = url_key,
+            tags = tags,
+            created_at = created_at,
+            last_access = created_at,
+            seq = seq,
+            ttl = ttl,
+            swr = swr or 0,
+            sie = sie or 0,
+            esi = false,
+            encoding = "identity",
+            body_location = "inline",
+            body_size = 0,
+            body_crc32 = 0,
+            variants = {},
+        }
+    end
+
+    local function exercise(adapter, label, is_lmdb)
+        local function chk(cond, msg)
+            assert_true(cond, label .. ": " .. msg)
+        end
+
+        chk(adapter:health(), "health")
+
+        -- set/get roundtrip + overwrite + missing key
+        local seq1 = adapter:next_seq()
+        chk(adapter:set("k1", mkmeta(seq1, "/a", { "t1", "cat_x" }, 1000, 3600), "hello"), "set k1")
+        local got = adapter:get("k1", 1005)
+        chk(got ~= nil and got.body == "hello", "get k1")
+        chk(got.meta.tags and got.meta.tags[1] == "t1", "meta tags roundtrip")
+        chk(adapter:get("nope", 1005) == nil, "get missing is nil")
+        local seq2 = adapter:next_seq()
+        chk(seq2 > seq1, "next_seq monotonic")
+        chk(adapter:set("k1", mkmeta(seq2, "/a", { "t1", "cat_x" }, 1000, 3600), "world"), "overwrite k1")
+        chk(adapter:get("k1", 1005).body == "world", "get overwritten k1")
+
+        -- variants
+        chk(adapter:set_variant("k1", "gzip", "gzipped"), "set_variant")
+        chk(adapter:get_variant("k1", "gzip") == "gzipped", "get_variant")
+        chk(adapter:get_variant("k1", "br") == nil, "get_variant missing is nil")
+
+        -- vary spec
+        chk(adapter:set_vary("bk1", {
+            headers = { "accept-language" }, cookies = { "currency" },
+            values = cjson_empty_array(), updated_at = 1000,
+        }), "set_vary")
+        local vary = adapter:get_vary("bk1")
+        chk(vary ~= nil and vary.headers[1] == "accept-language" and vary.cookies[1] == "currency", "get_vary roundtrip")
+        chk(adapter:get_vary("bk-missing") == nil, "get_vary missing is nil")
+
+        -- TTL/SWR validity windows (created 1000, ttl 10, swr 5)
+        local exp_meta = mkmeta(seq2, "/a", { "t1" }, 1000, 10, 5, 0)
+        chk(adapter:check_validity(exp_meta, 1005) == "fresh", "validity fresh")
+        chk(adapter:check_validity(exp_meta, 1012) == "stale", "validity stale in SWR window")
+        chk(adapter:check_validity(exp_meta, 1016) == "invalid", "validity invalid after SWR")
+
+        -- purge_tag: stale then hard
+        local live = mkmeta(adapter:next_seq(), "/b", { "t1" }, 1000, 3600)
+        adapter:purge_tag("example.com", "public", "t1", "stale", 2000)
+        chk(adapter:check_validity(live, 1005) == "stale", "purge_tag stale")
+        adapter:purge_tag("example.com", "public", "t1", "hard", 2001)
+        chk(adapter:check_validity(live, 1005) == "invalid", "purge_tag hard")
+
+        -- purge_prefix hard
+        local pref = mkmeta(adapter:next_seq(), "/c", { "cat_y" }, 1000, 3600)
+        adapter:purge_prefix("example.com", "public", "cat_", "hard", 2002)
+        chk(adapter:check_validity(pref, 1005) == "invalid", "purge_prefix hard")
+
+        -- purge_url hard
+        local urlm = mkmeta(adapter:next_seq(), "/target", { "other" }, 1000, 3600)
+        adapter:purge_url("example.com", "public", "/target", "hard", 2003)
+        chk(adapter:check_validity(urlm, 1005) == "invalid", "purge_url hard")
+
+        -- purge_all hard
+        local allm = mkmeta(adapter:next_seq(), "/d", { "zzz" }, 1000, 3600)
+        adapter:purge_all("example.com", "public", "hard", 2004)
+        chk(adapter:check_validity(allm, 1005) == "invalid", "purge_all hard")
+
+        -- touch last_access + delete
+        local tm = mkmeta(adapter:next_seq(), "/e", { "t9" }, 1000, 3600)
+        adapter:set("k5", tm, "touchme")
+        chk(adapter:touch("k5", { last_access = 9999 }), "touch")
+        local touched = adapter:get("k5", 1005)
+        chk(touched ~= nil and touched.meta.last_access == 9999, "touch applied")
+        chk(adapter:delete("k5"), "delete")
+        chk(adapter:get("k5", 1005) == nil, "get deleted is nil")
+
+        if is_lmdb then
+            -- stats counts live entries only; the fixed-timestamp entries above
+            -- are expired at wall-clock now, so add a fresh one first.
+            adapter:set("kfresh", mkmeta(adapter:next_seq(), "/fresh", { "tfresh" }, os.time(), 3600), "fresh")
+            local st = adapter:stats()
+            chk(type(st.entries) == "number" and st.entries >= 1, "stats entries live (got " .. tostring(st.entries) .. ")")
+
+            -- expired entry is removed by sweep
+            adapter:set("kexp", mkmeta(adapter:next_seq(), "/exp", { "tx" }, 1000, 1, 0, 0), "old")
+            local report = adapter:sweep(500, 5000)
+            chk(type(report.removed_invalid) == "number" and report.removed_invalid >= 1, "sweep removes invalid")
+            chk(adapter:get("kexp", 5000) == nil, "swept entry gone")
+
+            -- large body spills to disk blob (> inline threshold 1024 here)
+            local big = string.rep("x", 100 * 1024)
+            chk(adapter:set("kbig", mkmeta(adapter:next_seq(), "/big", { "tbig" }, 1000, 3600), big), "set large")
+            local gotbig = adapter:get("kbig", 1005)
+            chk(gotbig ~= nil and gotbig.body == big, "large blob roundtrip")
+            chk(adapter:stats().blob_bytes > 0, "blob_bytes accounted")
+        else
+            -- memory adapter: sweep/stats are documented no-op stubs
+            local report = adapter:sweep()
+            chk(type(report.scanned) == "number", "memory sweep report shape")
+            chk(type(adapter:stats().entries) == "number", "memory stats report shape")
+        end
+    end
+
+    -- lmdb_disk backend (real FFI, temp dir)
+    local tmp_dir = "/tmp/nolsc_lua_unit_actions_" .. tostring(ngx.worker.pid()) .. "_" .. tostring(os.time())
+    os.execute("rm -rf " .. tmp_dir .. " && mkdir -p " .. tmp_dir)
+    local lmdb_opts = {
+        cache_dir = tmp_dir, map_size_bytes = 16 * 1024 * 1024,
+        inline_threshold_bytes = 1024, max_disk_bytes = 64 * 1024 * 1024,
+        max_readers = 64, lib_dir = lib_dir,
+    }
+    local lmdb, lerr = storage_if.create("lmdb_disk", lmdb_opts)
+    assert_true(lmdb ~= nil, "lmdb_disk create failed: " .. tostring(lerr))
+    exercise(lmdb, "lmdb_disk", true)
+    lmdb:close()
+
+    -- persistence: reopen same dir, previously stored entries survive
+    local lmdb2, lerr2 = storage_if.create("lmdb_disk", lmdb_opts)
+    assert_true(lmdb2 ~= nil, "lmdb_disk reopen failed: " .. tostring(lerr2))
+    assert_true(lmdb2:stats().entries >= 1, "lmdb_disk entries survive reopen")
+    lmdb2:close()
+    os.execute("rm -rf " .. tmp_dir)
+
+    -- memory backend (lua_shared_dict or local fallback, whichever resty provides)
+    local mem, merr = storage_if.create("memory", {})
+    assert_true(mem ~= nil, "memory create failed: " .. tostring(merr))
+    exercise(mem, "memory", false)
+end
+
+progress_done()
