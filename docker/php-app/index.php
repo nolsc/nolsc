@@ -35,6 +35,16 @@ if ($uri === '/esi-page') {
     exit;
 }
 
+if ($uri === '/esi-page-nocache') {
+    header('Content-Type: text/html; charset=utf-8');
+    header('X-LiteSpeed-Cache-Control: no-cache,esi=on');
+    header('X-LiteSpeed-Tag: php-esi-nocache');
+    echo "<div id='php-outer-nc'>PHP OuterNC #{$count}</div>";
+    echo "<div id='php-hole-nc'><esi:include src='/esi-frag' /></div>";
+    echo str_repeat('N', 300);
+    exit;
+}
+
 if ($uri === '/esi-frag') {
     header('Content-Type: text/html; charset=utf-8');
     header('X-LiteSpeed-Cache-Control: no-cache');

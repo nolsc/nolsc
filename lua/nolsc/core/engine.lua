@@ -535,8 +535,16 @@ function M.handle(ctx, is_esi_subrequest)
     end
 
     -- 3) Request Bypass Check
+    -- Hard bypasses (non-GET/HEAD method, WebSocket, SSE) keep the
+    -- zero-copy streaming upstream pass: the capture flow forces GET,
+    -- drops request bodies, and buffering would break streaming.
+    -- Soft bypasses (URI pattern, bypass cookie, Authorization) skip
+    -- only the cache lookup below; the request then fetches, stores,
+    -- and ESI-assembles exactly like a MISS (steps 4-7), so a response
+    -- advertising `esi=on` is assembled even for bypassed requests.
     local bypass, bypass_reason = policy.should_bypass_request(req, cookies_map, cfg)
-    if bypass then
+    local skip_lookup = false
+    if bypass and policy.is_hard_bypass(bypass_reason) then
         status_hdr.apply("bypass", "public", cfg, nil)
         metrics.inc_request(parts.vhost, "bypass", "public")
         if is_esi_subrequest then
@@ -546,6 +554,8 @@ function M.handle(ctx, is_esi_subrequest)
             return
         end
         return ngx.exec("@nolsc_upstream_pass")
+    elseif bypass then
+        skip_lookup = true
     end
 
     -- 4) Private Session Check (only create/check if client has nolsc_priv or CMS session cookie)
@@ -558,7 +568,10 @@ function M.handle(ctx, is_esi_subrequest)
     end
 
     local now_ts = ngx.time()
-    local ckey, entry, state, _vary = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now_ts)
+    local ckey, entry, state, _vary
+    if not skip_lookup then
+        ckey, entry, state, _vary = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now_ts)
+    end
 
     -- 5) Fresh HIT
     if entry and state == "fresh" then
@@ -579,7 +592,10 @@ function M.handle(ctx, is_esi_subrequest)
         timeout = cache_cfg.lock_timeout or 10,
     })
     local locked = false
-    if lock then
+    -- Soft-bypassed requests skip the stampede lock (and its double-check
+    -- lookup) so distinct bypassed users are never coalesced onto one
+    -- origin fetch; they still store per the response headers below.
+    if lock and not skip_lookup then
         local elapsed, lerr = lock:lock("miss:" .. ckey)
         if elapsed then
             locked = true
@@ -608,8 +624,9 @@ function M.handle(ctx, is_esi_subrequest)
             end
             if locked and lock then lock:unlock(); locked = false end
             ngx.status = res and res.status or 502
-            status_hdr.apply("miss", "public", cfg, nil)
-            metrics.inc_request(parts.vhost, "miss", "public")
+            local fail_status = skip_lookup and "bypass" or "miss"
+            status_hdr.apply(fail_status, "public", cfg, nil)
+            metrics.inc_request(parts.vhost, fail_status, "public")
             ngx.print(res and res.body or "Bad Gateway")
             return
         end
@@ -626,7 +643,10 @@ function M.handle(ctx, is_esi_subrequest)
         local out_status = eval.cacheable and "miss" or "bypass"
 
         local final_body = plain_body
-        if eval.esi and cfg.esi and cfg.esi.enabled ~= false then
+        -- Assemble whenever the origin advertised ESI, even if the
+        -- response is not cacheable (eval.esi is also propagated on
+        -- non-cacheable returns; parsed.esi is the direct source).
+        if (parsed.esi or eval.esi) and cfg.esi and cfg.esi.enabled ~= false then
             final_body = esi_proc.process(plain_body, req.esi_depth or 0, cfg, metrics, req.host)
         end
 

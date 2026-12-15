@@ -42,15 +42,31 @@ function M.should_bypass_request(req, cookies_map, cfg)
     return false, nil
 end
 
+-- Hard/streaming bypasses cannot go through the origin-capture flow
+-- (capture forces GET and drops the request body, and assembly would
+-- destroy streaming): non-cacheable methods, WebSocket upgrades, SSE.
+-- All other bypass reasons (URI pattern, bypass cookie, Authorization)
+-- are "soft": skip the cache lookup only, then fetch + process + store
+-- exactly like a MISS so an `esi=on` response is still assembled.
+local HARD_BYPASS_REASONS = { method = true, websocket = true, sse = true }
+
+function M.is_hard_bypass(reason)
+    return HARD_BYPASS_REASONS[reason] == true
+end
+
 function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
     local cache_cfg = cfg.cache or {}
+    -- ESI is orthogonal to cacheability: propagate it on every return
+    -- path (including non-cacheable ones) so the caller assembles any
+    -- response whose headers advertise ESI, cacheable or not.
+    local esi_enabled = (cfg.esi and cfg.esi.enabled ~= false and parsed.esi == true) or false
     local allowed_statuses = cache_cfg.cacheable_statuses or { [200] = true }
     if not allowed_statuses[status] then
-        return { cacheable = false, reason = "status:" .. tostring(status) }
+        return { cacheable = false, reason = "status:" .. tostring(status), esi = esi_enabled }
     end
 
     if parsed.headers["content-type"] and str.lower(parsed.headers["content-type"]):find("text/event-stream", 1, true) then
-        return { cacheable = false, reason = "sse_response" }
+        return { cacheable = false, reason = "sse_response", esi = esi_enabled }
     end
 
     local scope = parsed.scope
@@ -60,19 +76,19 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
     if not scope then
         local dttl = cache_cfg.default_ttl or 0
         if dttl <= 0 then
-            return { cacheable = false, reason = "no_cache_headers" }
+            return { cacheable = false, reason = "no_cache_headers", esi = esi_enabled }
         end
         scope = "public"
         ttl = dttl
     end
 
     if scope == "no-cache" then
-        return { cacheable = false, reason = "explicit_no_cache" }
+        return { cacheable = false, reason = "explicit_no_cache", esi = esi_enabled }
     end
 
     -- Set-Cookie handling: do not cache Set-Cookie responses publicly unless explicitly LiteSpeed public
     if parsed.set_cookie and scope == "public" and not parsed.has_litespeed then
-        return { cacheable = false, reason = "set_cookie" }
+        return { cacheable = false, reason = "set_cookie", esi = esi_enabled }
     end
 
     if ttl == nil then
@@ -84,7 +100,7 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
     end
 
     if ttl <= 0 then
-        return { cacheable = false, reason = "zero_ttl" }
+        return { cacheable = false, reason = "zero_ttl", esi = esi_enabled }
     end
 
     local swr = parsed.swr
@@ -94,14 +110,6 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
     local sie = parsed.sie
     if sie == nil then
         sie = cache_cfg.default_sie or 0
-    end
-
-    local esi_enabled = false
-    if cfg.esi and cfg.esi.enabled ~= false and not is_esi_subrequest then
-        esi_enabled = parsed.esi == true
-    elseif cfg.esi and cfg.esi.enabled ~= false and is_esi_subrequest then
-        -- Nested ESI allowed up to max_depth
-        esi_enabled = parsed.esi == true
     end
 
     return {

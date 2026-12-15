@@ -24,7 +24,7 @@ end
 -- Progress reporting: call progress(label) at the start of each suite; the
 -- previous suite's completion (with elapsed time) is reported on the next
 -- call, and progress_done() flushes the last suite + total.
-local SUITE_TOTAL = 8
+local SUITE_TOTAL = 9
 local suite_no = 0
 local suite_label = nil
 local suite_started = os.clock()
@@ -389,6 +389,78 @@ do
     local mem, merr = storage_if.create("memory", {})
     assert_true(mem ~= nil, "memory create failed: " .. tostring(merr))
     exercise(mem, "memory", false)
+end
+
+progress("Policy: ESI flag propagates on non-cacheable returns; hard vs soft bypass")
+do
+    local policy = require("nolsc.core.policy")
+    local config_mod = require("nolsc.config")
+
+    -- Hard bypasses keep the streaming upstream pass; everything else is
+    -- soft (skip lookup only, still fetch/process/store like a MISS).
+    assert_true(policy.is_hard_bypass("method"))
+    assert_true(policy.is_hard_bypass("websocket"))
+    assert_true(policy.is_hard_bypass("sse"))
+    assert_true(not policy.is_hard_bypass("uri_pattern"))
+    assert_true(not policy.is_hard_bypass("cookie:wordpress_logged_in_x"))
+    assert_true(not policy.is_hard_bypass("authorization"))
+    assert_true(not policy.is_hard_bypass(nil))
+
+    local function ev(status, hdrs, cfg)
+        local parsed = parser.parse_response(hdrs, 1000)
+        return policy.evaluate_response(status, parsed, cfg or config_mod.defaults(), false)
+    end
+
+    -- Cacheable public esi=on: esi propagated (regression)
+    local e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "public,max-age=120,esi=on" })
+    assert_true(e.cacheable and e.esi == true, "cacheable esi=on")
+
+    -- explicit no-cache + esi=on: not cacheable, still ESI
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "no-cache,esi=on" })
+    assert_true(not e.cacheable and e.esi == true, "no-cache esi=on")
+    assert_eq(e.reason, "explicit_no_cache")
+
+    -- bare esi=on with default_ttl=0: no cache headers, still ESI
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "esi=on" })
+    assert_true(not e.cacheable and e.esi == true, "bare esi=on")
+    assert_eq(e.reason, "no_cache_headers")
+
+    -- zero TTL + esi=on
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "public,max-age=0,esi=on" })
+    assert_true(not e.cacheable and e.esi == true, "zero_ttl esi=on")
+    assert_eq(e.reason, "zero_ttl")
+
+    -- non-cacheable status + esi=on
+    e = ev(500, { ["X-LiteSpeed-Cache-Control"] = "public,max-age=120,esi=on" })
+    assert_true(not e.cacheable and e.esi == true, "bad status esi=on")
+
+    -- SSE response + esi=on
+    e = ev(200, {
+        ["X-LiteSpeed-Cache-Control"] = "public,max-age=120,esi=on",
+        ["Content-Type"] = "text/event-stream",
+    })
+    assert_true(not e.cacheable and e.esi == true, "sse_response esi=on")
+
+    -- public Set-Cookie without LiteSpeed headers, ESI via Surrogate-Control
+    e = ev(200, {
+        ["Cache-Control"] = "public,max-age=120",
+        ["Surrogate-Control"] = "content=\"ESI/1.0\"",
+        ["Set-Cookie"] = "s=1; Path=/",
+    })
+    assert_true(not e.cacheable and e.esi == true, "set_cookie esi=on")
+    assert_eq(e.reason, "set_cookie")
+
+    -- ESI disabled in config: never propagated
+    local cfg_off = config_mod.defaults()
+    cfg_off.esi.enabled = false
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "public,max-age=120,esi=on" }, cfg_off)
+    assert_true(e.cacheable and e.esi == false, "esi disabled")
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "no-cache,esi=on" }, cfg_off)
+    assert_true(not e.cacheable and e.esi == false, "esi disabled non-cacheable")
+
+    -- No ESI directive at all: esi stays false on both paths
+    e = ev(200, { ["X-LiteSpeed-Cache-Control"] = "no-cache" })
+    assert_true(not e.cacheable and e.esi == false, "no esi directive")
 end
 
 progress_done()

@@ -300,6 +300,92 @@ def test_09_parallel_esi():
     assert "PRIV_FRAG_user=userB#2" in txt2
     assert "NOCACHE_FRAG#2" in txt2
 
+    # ESI must also assemble on bypassed + non-cacheable responses:
+    # assembly follows the origin ESI headers, storage follows the
+    # normal cache directives, independent of request-bypass reasons.
+    print("   -> ESI on bypass-cookie, bypass-URI, no-cache, bare esi=on, private...")
+    reset_all()
+
+    # (a) Bypass cookie (wordpress_logged_in_*): lookup skipped (fresh
+    # outer every time) but assembled + stored per public headers.
+    wp_cookie = {"Cookie": "wordpress_logged_in_abc=1"}
+    st, hb1, _sc, bb1 = req(PROXY_PORT, "/esi-page", headers=wp_cookie)
+    txtb1 = bb1.decode()
+    assert st == 200 and "Outer #1" in txtb1 and "PUB_FRAG_1#1" in txtb1
+    assert "NOCACHE_FRAG#1" in txtb1 and "SECRET_FALLBACK" not in txtb1
+    assert "<esi:" not in txtb1 and "<!--esi" not in txtb1
+    st, hb2, _sc, bb2 = req(PROXY_PORT, "/esi-page", headers=wp_cookie)
+    assert "Outer #2" in bb2.decode() and "<esi:" not in bb2.decode()
+    # Non-bypass client now HITs the outer stored by the bypassed fetch,
+    # with fragments still assembled fresh (nocache hole increments).
+    st, hb3, _sc, bb3 = req(PROXY_PORT, "/esi-page")
+    txtb3 = bb3.decode()
+    assert hb3["x-nolsc-cache"] == "hit" and "Outer #2" in txtb3
+    assert "PUB_FRAG_1#1" in txtb3 and "<esi:" not in txtb3
+
+    # (b) Bypass URI pattern (^/wp-admin): assembled, lookup skipped.
+    st, hw1, _sc, bw1 = req(PROXY_PORT, "/wp-admin/esi-page")
+    assert st == 200 and "OuterAdmin #1" in bw1.decode() and "PUB_FRAG_3#1" in bw1.decode()
+    assert "<esi:" not in bw1.decode()
+    st, hw2, _sc, bw2 = req(PROXY_PORT, "/wp-admin/esi-page")
+    assert "OuterAdmin #2" in bw2.decode() and "<esi:" not in bw2.decode()
+
+    # (c) no-cache,esi=on outer: assembled every time, never stored.
+    # (Fragment counter is shared with /esi-page above, so compare
+    # relative increments instead of absolute numbers.)
+    st, hn1, _sc, bn1 = req(PROXY_PORT, "/esi-page-nocache")
+    txtn1 = bn1.decode()
+    assert "OuterNC #1" in txtn1 and "NOCACHE_FRAG#" in txtn1 and "<esi:" not in txtn1
+    assert hn1["x-nolsc-cache"] == "bypass"
+    fragn1 = txtn1.split("NOCACHE_FRAG#")[1].split("<")[0]
+    st, hn2, _sc, bn2 = req(PROXY_PORT, "/esi-page-nocache")
+    txtn2 = bn2.decode()
+    assert "OuterNC #2" in txtn2 and "<esi:" not in txtn2
+    assert txtn2.split("NOCACHE_FRAG#")[1].split("<")[0] == str(int(fragn1) + 1)
+    assert hn2["x-nolsc-cache"] == "bypass"
+
+    # (d) Bare esi=on (no scope/TTL, default_ttl=0): assembled, not stored;
+    # the cacheable fragment is still cached (#1 on both requests).
+    st, hba1, _sc, bba1 = req(PROXY_PORT, "/esi-page-bare")
+    assert "OuterBare #1" in bba1.decode() and "PUB_FRAG_9#1" in bba1.decode()
+    assert "<esi:" not in bba1.decode()
+    st, hba2, _sc, bba2 = req(PROXY_PORT, "/esi-page-bare")
+    assert "OuterBare #2" in bba2.decode() and "PUB_FRAG_9#1" in bba2.decode()
+    assert hba2["x-nolsc-cache"] == "bypass"
+
+    # (e) private,esi=on outer under a bypass cookie: per-user private
+    # storage + assembly, then a private HIT for the same user.
+    st, hp1, _sc, bp1 = req(PROXY_PORT, "/esi-page-private",
+                            headers={"Cookie": "PHPSESSID=userA; wordpress_logged_in_x=1"})
+    txtp1 = bp1.decode()
+    assert "OuterPriv #1" in txtp1 and "PRIV_FRAG_user=userA#" in txtp1 and "<esi:" not in txtp1
+    fragpa = txtp1.split("PRIV_FRAG_user=userA#")[1].split("<")[0]
+    st, hp2, _sc, bp2 = req(PROXY_PORT, "/esi-page-private",
+                            headers={"Cookie": "PHPSESSID=userB; wordpress_logged_in_x=1"})
+    txtp2 = bp2.decode()
+    assert "OuterPriv #2" in txtp2 and "<esi:" not in txtp2
+    assert txtp2.split("PRIV_FRAG_user=userB#")[1].split("<")[0] == str(int(fragpa) + 1)
+    # Private scope folds every CMS cookie present (key.lua), so the
+    # wp-cookie scope differs from the PHPSESSID-only scope: first
+    # PHPSESSID-only fetch misses (#3), the repeat with the identical
+    # cookie set HITs the private outer + fragment.
+    st, hp3, scp3, bp3 = req(PROXY_PORT, "/esi-page-private",
+                             headers={"Cookie": "PHPSESSID=userA"})
+    txtp3 = bp3.decode()
+    assert "OuterPriv #3" in txtp3 and "PRIV_FRAG_user=userA#" in txtp3 and "<esi:" not in txtp3
+    fragpa2 = txtp3.split("PRIV_FRAG_user=userA#")[1].split("<")[0]
+    # Round-trip the issued nolsc_priv cookie (as in test_03) so the
+    # private scope is stable; the fragment then re-fetches once under
+    # the now-stable scope (its stored copy used an ephemeral scope).
+    priv_cookie_p = next((c.split(";", 1)[0] for c in scp3 if c.startswith("nolsc_priv=")), None)
+    assert priv_cookie_p, "private esi=on response must issue nolsc_priv cookie"
+    st, hp4, _sc, bp4 = req(PROXY_PORT, "/esi-page-private",
+                            headers={"Cookie": f"PHPSESSID=userA; {priv_cookie_p}"})
+    txtp4 = bp4.decode()
+    assert hp4["x-nolsc-cache"] == "hit" and "OuterPriv #3" in txtp4
+    assert txtp4.split("PRIV_FRAG_user=userA#")[1].split("<")[0] == str(int(fragpa2) + 1)
+    assert "<esi:" not in txtp4
+
 
 def test_10_php_fastcgi():
     print("-> [10/12] Direct PHP-FPM FastCGI caching, LSCACHE_ADV_CACHE, ESI & Purge...")
@@ -330,6 +416,18 @@ def test_10_php_fastcgi():
     assert st == 200 and he2["x-nolsc-cache"] == "hit"
     assert be1.decode().split("PHP_DYNAMIC_HOLE#")[0] == be2.decode().split("PHP_DYNAMIC_HOLE#")[0]
     assert be1.decode().split("PHP_DYNAMIC_HOLE#")[1] != be2.decode().split("PHP_DYNAMIC_HOLE#")[1]
+
+    # FastCGI: ESI assembly on bypassed (logged-in cookie) and
+    # non-cacheable (no-cache,esi=on) responses.
+    st, hbp, _sc, bbp = req(FCGI_PORT, "/esi-page", headers={"Cookie": "wordpress_logged_in_x=1"})
+    assert st == 200 and "PHP Outer #" in bbp.decode() and "PHP_DYNAMIC_HOLE#" in bbp.decode()
+    assert "<esi:" not in bbp.decode()
+    st, hnc1, _sc, bnc1 = req(FCGI_PORT, "/esi-page-nocache")
+    assert st == 200 and "PHP OuterNC #" in bnc1.decode() and "PHP_DYNAMIC_HOLE#" in bnc1.decode()
+    assert "<esi:" not in bnc1.decode() and hnc1["x-nolsc-cache"] == "bypass"
+    st, hnc2, _sc, bnc2 = req(FCGI_PORT, "/esi-page-nocache")
+    assert "PHP OuterNC #" in bnc2.decode() and "<esi:" not in bnc2.decode()
+    assert bnc1.decode().split("PHP OuterNC #")[1] != bnc2.decode().split("PHP OuterNC #")[1]
 
 
 def test_11_crawler_metrics_and_cli():

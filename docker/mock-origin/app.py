@@ -206,6 +206,59 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, "internal error", {"Cache-Control": "no-store"})
             return
 
+        # 8b) ESI on non-cacheable / bypassed responses: assembly must
+        # happen regardless of cacheability or request-bypass reasons.
+        if path == "/esi-page-nocache":
+            n = inc("esi-nocache-outer")
+            html = (
+                f"<div>OuterNC #{n}</div>"
+                f"<div><esi:include src='/esi-frag-nocache' /></div>"
+                f"<p>{'N' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "no-cache,esi=on",
+                "X-LiteSpeed-Tag": "esi-nocache-outer",
+            })
+            return
+
+        if path == "/esi-page-bare":
+            n = inc("esi-bare-outer")
+            html = (
+                f"<div>OuterBare #{n}</div>"
+                f"<div><esi:include src='/esi-frag-pub?id=9' /></div>"
+                f"<p>{'B' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "esi=on",
+            })
+            return
+
+        if path == "/esi-page-private":
+            n = inc("esi-private-outer")
+            html = (
+                f"<div>OuterPriv #{n}</div>"
+                f"<div><esi:include src='/esi-frag-priv' /></div>"
+                f"<p>{'P' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "private,max-age=120,esi=on",
+                "X-LiteSpeed-Tag": "esi-private-outer",
+            })
+            return
+
+        if path == "/wp-admin/esi-page":
+            n = inc("esi-wpadmin-outer")
+            html = (
+                f"<div>OuterAdmin #{n}</div>"
+                f"<div><esi:include src='/esi-frag-pub?id=3' /></div>"
+                f"<p>{'A' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "public,max-age=3600,esi=on",
+                "X-LiteSpeed-Tag": "esi-wpadmin-outer",
+            })
+            return
+
         # 9) Sitemap & crawlable pages
         if path == "/sitemap.xml":
             host = self.headers.get("Host", "localhost:8080")
