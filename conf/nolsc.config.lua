@@ -30,6 +30,7 @@ return {
         default_sie = 300,
         litespeed_compat_headers = true,
         debug_headers = false,
+        debug_logs = false,
         vary_webp = true,
         vary_mobile = true,
         vary_lscache_cookie = "_lscache_vary",

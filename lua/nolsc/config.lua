@@ -34,6 +34,7 @@ function M.defaults()
             lock_exptime = 30,
             litespeed_compat_headers = true,
             debug_headers = false,
+            debug_logs = false, -- emit [cache] action logs (hit/miss/store/bypass/revalidate/ESI) at INFO
             cacheable_methods = { GET = true, HEAD = true },
             cacheable_statuses = { [200] = true, [203] = true, [206] = true, [300] = true, [301] = true, [404] = true, [410] = true },
             bypass_uri_patterns = {
