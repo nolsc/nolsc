@@ -26,6 +26,20 @@ Endpoints:
 - **Prometheus Metrics**: `http://localhost:9080/metrics`
 - **Admin REST API**: `http://localhost:9080/_nolsc/api/v1/{health,stats,purge,inspect,crawler/*}`
 
+## Reusing in Your Own Nginx Config
+
+`conf/nolsc/` contains drop-in pieces for existing OpenResty servers. The fastest path is including a full location set inside your own `server` block (requires the http-context prerequisites from `conf/nginx.conf`: `lua_package_path`, shared dicts, `init_by_lua`/`init_worker_by_lua`, and the `nolsc_http_upstream`/`nolsc_php_upstream` upstreams):
+
+```nginx
+server {
+    listen 8080;
+    server_name example.com;
+    include nolsc/nolsc-locations-proxy.conf;    # or -fastcgi variant
+}
+```
+
+For piecemeal composition, include the body fragments inside your own locations instead: `nolsc-vars.conf` (capture/ESI variables for `location /`), `nolsc-capture-{proxy,fastcgi}.conf` (`/_nolsc_origin_capture` body), and `nolsc-upstream-{proxy,fastcgi}.conf` (`@nolsc_upstream_pass` body).
+
 ## CLI Usage
 
 ```bash

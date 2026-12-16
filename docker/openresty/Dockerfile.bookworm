@@ -20,6 +20,7 @@ RUN mkdir -p /usr/local/nolsc/lib /usr/local/nolsc/lua /usr/local/nolsc/conf /us
 COPY --from=rust-builder /out/*.so /usr/local/nolsc/lib/
 COPY lua/ /usr/local/nolsc/lua/
 COPY conf/ /usr/local/nolsc/conf/
+COPY conf/nolsc/ /usr/local/openresty/nginx/conf/nolsc/
 COPY admin-ui/ /usr/local/nolsc/admin-ui/
 COPY bin/nolsc-cli /usr/local/nolsc/bin/nolsc-cli
 COPY tests/ /usr/local/nolsc/tests/

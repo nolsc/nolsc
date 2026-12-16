@@ -81,7 +81,7 @@ This file documents the approved architecture, design decisions, invariants, rep
 | `lua/nolsc/crawler/` | XML sitemap/index parser (`sitemap.lua`) + load-throttled cosocket warmer (`worker.lua`) |
 | `lua/nolsc/observability/` | Prometheus `/metrics` (`metrics.lua`) + authenticated REST API (`admin_api.lua`) |
 | `lua/nolsc/util/` | String/HMAC/negotiation helpers (`str.lua`) + cosocket HTTP/1.1 client (`http_client.lua`) |
-| `conf/` | `nginx.conf`, `nolsc.config.lua`, `vhosts/{proxy,fastcgi,admin}.conf` |
+| `conf/` | `nginx.conf`, `nolsc.config.lua`, `vhosts/{proxy,fastcgi,admin}.conf`, reusable `nolsc/*.conf` snippets (`nolsc-vars.conf`, capture/upstream body fragments per upstream type, full `nolsc-locations-{proxy,fastcgi}.conf` sets to include in any server block via relative `include nolsc/...`) |
 | `admin-ui/index.html` | Zero-build single-page Admin Dashboard |
 | `bin/nolsc-cli` | Portable Bash + `curl` CLI for health, stats, purge, inspect, and crawler |
 | `docker/` | `Dockerfile.bookworm`, `Dockerfile.alpine`, `docker-compose.yml`, `mock-origin/`, `php-app/` |
