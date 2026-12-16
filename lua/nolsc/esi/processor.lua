@@ -200,4 +200,96 @@ function M.process(html, depth, cfg, metrics, host_hdr)
     return table.concat(out)
 end
 
+-- Streaming variant for outermost client responses: every include is
+-- dispatched up-front as a single capture in its own light thread
+-- (parallel fetch), then segments are emitted in document order --
+-- literals immediately, each fragment as soon as its thread finishes
+-- (later fragments keep running meanwhile). Returns total bytes emitted.
+-- Falls back to sequential single captures if thread spawn is unavailable.
+function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
+    if not html or html == "" then
+        return 0
+    end
+    local max_depth = (cfg.esi and cfg.esi.max_depth) or 3
+    if depth >= max_depth then
+        emit(html)
+        return #html
+    end
+
+    local plan, err = esi_ffi.parse(html, cfg.lib_dir)
+    if not plan then
+        ngx.log(ngx.ERR, "nolsc esi parse failed: ", tostring(err))
+        emit(html)
+        return #html
+    end
+    if not plan.has_esi then
+        emit(html)
+        return #html
+    end
+
+    local include_reqs, include_meta = collect_includes(html, plan, cfg, host_hdr, depth)
+    local vhost = host_hdr or "default"
+
+    local threads = {}
+    local threaded = 0
+    if ngx.thread and ngx.thread.spawn then
+        for i, item in ipairs(include_reqs) do
+            local it = item
+            local th = ngx.thread.spawn(function()
+                return ngx.location.capture("/_nolsc_esi_subrequest", it.opts)
+            end)
+            threads[i] = th
+            if th then threaded = threaded + 1 end
+        end
+    end
+    dbg(cfg, "esi stream start depth=", depth, " includes=", #include_reqs, " threaded=", threaded)
+
+    local bytes = 0
+    local function out(s)
+        if s and s ~= "" then
+            emit(s)
+            bytes = bytes + #s
+        end
+    end
+
+    for idx, seg in ipairs(plan.segments or {}) do
+        if seg.kind == "literal" then
+            out(html:sub(seg.start + 1, seg["end"]))
+        elseif seg.kind == "inline" then
+            if seg.fetchable then
+                out(html:sub(seg.start + 1, seg["end"]))
+            end
+        elseif seg.kind == "include" then
+            local meta = include_meta[idx]
+            if meta and meta.inline_body then
+                out(meta.inline_body)
+                if metrics then metrics.inc_esi(vhost, "inline") end
+            elseif meta and meta.blocked then
+                if metrics then metrics.inc_esi(vhost, "error") end
+            elseif meta and meta.req_idx then
+                local r
+                local th = threads[meta.req_idx]
+                if th then
+                    local ok, res = ngx.thread.wait(th)
+                    if ok then r = res end
+                else
+                    r = ngx.location.capture("/_nolsc_esi_subrequest", include_reqs[meta.req_idx].opts)
+                end
+                if r and r.status >= 200 and r.status < 400 then
+                    out(r.body or "")
+                    local frag_status = (r.header and (r.header["X-NoLSC-Cache"] or r.header["x-nolsc-cache"])) or "miss"
+                    if metrics then metrics.inc_esi(vhost, frag_status == "hit" and "hit" or "miss") end
+                else
+                    if metrics then metrics.inc_esi(vhost, "error") end
+                    if meta.onerror ~= "continue" then
+                        ngx.log(ngx.WARN, "nolsc esi fragment failed: ", tostring(meta.src), " status=", tostring(r and r.status))
+                    end
+                end
+            end
+        end
+    end
+
+    return bytes
+end
+
 return M

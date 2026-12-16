@@ -5,6 +5,7 @@ import gzip
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -31,6 +32,49 @@ def req(port, path, method="GET", headers=None, body=None):
     set_cookies = resp.headers.get_all("Set-Cookie") or []
     conn.close()
     return resp.status, r_headers, set_cookies, raw
+
+
+def _decode_chunked(data):
+    out = b""
+    while True:
+        nl = data.find(b"\r\n")
+        if nl < 0:
+            break
+        size = int(data[:nl].split(b";")[0] or b"0", 16)
+        if size == 0:
+            break
+        out += data[nl + 2:nl + 2 + size]
+        data = data[nl + 2 + size + 2:]
+    return out
+
+
+def raw_req(port, path, headers=None):
+    """Raw-socket GET timing first-byte arrival; returns (ttfb, headers, body)."""
+    sock = socket.create_connection((PROXY_HOST, port), timeout=10)
+    t0 = time.time()
+    hdrs = {"Host": "localhost", "Accept-Encoding": "gzip", "Connection": "close"}
+    hdrs.update(headers or {})
+    lines = [f"GET {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()] + ["", ""]
+    sock.sendall("\r\n".join(lines).encode())
+    first = None
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        if first is None:
+            first = time.time() - t0
+        data += chunk
+    sock.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    resp_headers = {}
+    for line in head.decode("iso-8859-1").split("\r\n")[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    if resp_headers.get("transfer-encoding") == "chunked":
+        body = _decode_chunked(body)
+    return first, resp_headers, body
 
 
 def admin_req(path, method="GET", payload=None, token=ADMIN_TOKEN):
@@ -408,6 +452,23 @@ def test_09_parallel_esi():
         if "SHORT_FRAG#2" in txtsf3:
             break
     assert "SHORT_FRAG#2" in txtsf3, f"stale fragment was not revalidated: {txtsf3[:120]}"
+
+    # (g) Outermost ESI responses stream: headers + literal prefix arrive
+    # long before the 600ms fragment resolves, identity-encoded despite
+    # the gzip offer, with the fully assembled body in the end. Second
+    # request exercises the streamed HIT path.
+    reset_all()
+    ttfb, hstream, bstream = raw_req(PROXY_PORT, "/esi-page-slowfrag")
+    txtstream = bstream.decode()
+    assert ttfb is not None and ttfb < 0.3, f"ESI response not streamed (ttfb={ttfb})"
+    assert "content-encoding" not in hstream, "streamed ESI must be identity"
+    assert "SlowOuter #1 PREFIX" in txtstream and "SLOW_FRAG#1" in txtstream
+    assert "SUFFIX" in txtstream and "<esi:" not in txtstream
+    ttfb2, hstream2, bstream2 = raw_req(PROXY_PORT, "/esi-page-slowfrag")
+    txtstream2 = bstream2.decode()
+    assert hstream2.get("x-nolsc-cache") == "hit" and ttfb2 < 0.3
+    assert "SlowOuter #1 PREFIX" in txtstream2 and "SLOW_FRAG#1" in txtstream2
+    assert "content-encoding" not in hstream2
 
 
 def test_10_php_fastcgi():

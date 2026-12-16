@@ -25,6 +25,12 @@ local function dbg(cfg, ...)
     end
 end
 
+-- Emit one streamed ESI chunk to the client immediately (chunked).
+local function stream_emit(chunk)
+    ngx.print(chunk)
+    ngx.flush(true)
+end
+
 local STRIP_HOP_BY_HOP = {
     ["connection"] = true,
     ["keep-alive"] = true,
@@ -238,6 +244,23 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
     if meta.esi and cfg.esi and cfg.esi.enabled ~= false then
         -- Decode canonical zstd -> expand parallel ESI -> recompress for client
         local plain = compression.decode_canonical(entry.body, meta.encoding, cfg)
+        if not req.is_esi_subrequest and req.method ~= "HEAD" then
+            -- Stream outermost ESI responses segment-by-segment (identity;
+            -- the one-shot edge compressor cannot compress incrementally).
+            -- Headers/status go first so fragments emit as they resolve.
+            ngx.status = meta.status or 200
+            copy_response_headers(meta.headers, cfg, extra_set_cookie)
+            ngx.header["Content-Length"] = nil
+            ngx.header["Content-Encoding"] = nil
+            status_hdr.apply(cache_status, scope_label, cfg, meta)
+            metrics.inc_request(meta.vhost, cache_status, scope_label)
+            local n = esi_proc.process_stream(plain, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
+            dbg(cfg, "esi streamed (", cache_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+                " in_bytes=", #plain, " out_bytes=", n, " enc=identity")
+            metrics.observe_latency("edge", ngx.now() - t_start)
+            ngx.eof()
+            return
+        end
         local assembled = esi_proc.process(plain, req.esi_depth or 0, cfg, metrics, req.host)
         dbg(cfg, "esi assembled (", cache_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
             " in_bytes=", #plain, " out_bytes=", #assembled)
@@ -702,6 +725,24 @@ function M.handle(ctx, is_esi_subrequest)
 
         local scope_label = (eval.scope == "private") and "private" or "public"
         local out_status = eval.cacheable and "miss" or "bypass"
+
+        -- Stream outermost ESI responses segment-by-segment (identity;
+        -- see render_and_send_entry). Fragments/HEAD stay buffered.
+        if (parsed.esi or eval.esi) and cfg.esi and cfg.esi.enabled ~= false
+            and not req.is_esi_subrequest and req.method ~= "HEAD" then
+            ngx.status = res.status
+            copy_response_headers(str.headers_to_pairs(res.header or {}), cfg, extra_sc)
+            ngx.header["Content-Length"] = nil
+            ngx.header["Content-Encoding"] = nil
+            status_hdr.apply(out_status, scope_label, cfg, nil)
+            metrics.inc_request(parts.vhost, out_status, scope_label)
+            local n = esi_proc.process_stream(plain_body, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
+            dbg(cfg, "esi streamed (", out_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+                " in_bytes=", #plain_body, " out_bytes=", n, " enc=identity",
+                " soft_bypass=", tostring(skip_lookup == true))
+            metrics.observe_latency("origin", ngx.now() - t_start)
+            return
+        end
 
         local final_body = plain_body
         -- Assemble whenever the origin advertised ESI, even if the

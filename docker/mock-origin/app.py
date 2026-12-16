@@ -214,6 +214,28 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/esi-frag-slow":
+            n = inc("esi-frag-slow")
+            time.sleep(0.6)
+            self._send(200, f"SLOW_FRAG#{n}", {
+                "X-LiteSpeed-Cache-Control": "public,max-age=300",
+                "X-LiteSpeed-Tag": "frag-slow",
+            })
+            return
+
+        if path == "/esi-page-slowfrag":
+            n = inc("esi-slowfrag-outer")
+            html = (
+                f"<div>SlowOuter #{n} PREFIX</div>"
+                f"<div><esi:include src='/esi-frag-slow' /></div>"
+                f"<div>SUFFIX</div><p>{'S' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "public,max-age=3600,esi=on",
+                "X-LiteSpeed-Tag": "esi-slowfrag-outer",
+            })
+            return
+
         if path == "/esi-page-shortfrag":
             n = inc("esi-shortfrag-outer")
             html = (

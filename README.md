@@ -10,7 +10,7 @@
   - `libnolsc_esi.so`: Linear zero-backtracking O(N) ESI parser (`<esi:include>`, `<esi:inline>`, `<esi:remove>`, `<esi:comment>`, `<!--esi ... -->`).
   - `libnolsc_compress.so`: Native `zstd`, `brotli`, and `gzip` (`flate2`) powering **Single-Origin Fetch + Canonical Zstd / Lazy Edge Variant Caching**.
 - **Pluggable Storage Abstraction**: High-level Lua `StorageAdapter` interface (`lua/nolsc/storage/interface.lua`) for non-blocking cosocket drivers (Redis/Valkey) + Rust `StorageBackend` trait for native embedded engines.
-- **Parallel ESI**: Concurrent subrequest resolution via `ngx.location.capture_multi`, allowing publicly cached pages to embed private per-user and `no-cache` blocks.
+- **Parallel ESI**: Concurrent subrequest resolution (single capture for one include, `capture_multi` for many; outermost responses streamed segment-by-segment), allowing publicly cached pages to embed private per-user and `no-cache` blocks.
 - **Background Crawler, Control Plane & Stock-Plugin Compatible**: Load-throttled sitemap/vary warmer, authenticated Admin REST API + Dashboard + Prometheus `/metrics`, `bin/nolsc-cli`. Drop-in compatible with stock LiteSpeed Cache CMS plugins/modules (verified against LSCache WP 7.9.5) — no NoLSC-specific plugin required.
 
 ## Quick Start (Docker Compose)
