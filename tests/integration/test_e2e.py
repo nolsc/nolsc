@@ -386,6 +386,29 @@ def test_09_parallel_esi():
     assert txtp4.split("PRIV_FRAG_user=userA#")[1].split("<")[0] == str(int(fragpa2) + 1)
     assert "<esi:" not in txtp4
 
+    # (f) Stale ESI fragment must background-revalidate (SWR from inside
+    # the subrequest), exactly like a stale main response: outer stays
+    # HIT while the short-TTL fragment refreshes behind the scenes.
+    st, hsf1, _sc, bsf1 = req(PROXY_PORT, "/esi-page-shortfrag")
+    assert "OuterSF #1" in bsf1.decode() and "SHORT_FRAG#1" in bsf1.decode()
+    time.sleep(1.3)  # fragment ttl=1 expires; default SWR window applies
+    st, hsf2, _sc, bsf2 = req(PROXY_PORT, "/esi-page-shortfrag")
+    txtsf2 = bsf2.decode()
+    assert hsf2["x-nolsc-cache"] == "hit" and "OuterSF #1" in txtsf2
+    assert "SHORT_FRAG#1" in txtsf2  # stale fragment served immediately
+    # Poll briefly: the background revalidate timer must refresh the
+    # fragment without waiting for SWR expiry (fixed sleeps are flaky
+    # under load; absence of revalidation times out and fails).
+    txtsf3 = ""
+    for _ in range(30):
+        time.sleep(0.2)
+        st, hsf3, _sc, bsf3 = req(PROXY_PORT, "/esi-page-shortfrag")
+        txtsf3 = bsf3.decode()
+        assert hsf3["x-nolsc-cache"] == "hit" and "OuterSF #1" in txtsf3
+        if "SHORT_FRAG#2" in txtsf3:
+            break
+    assert "SHORT_FRAG#2" in txtsf3, f"stale fragment was not revalidated: {txtsf3[:120]}"
+
 
 def test_10_php_fastcgi():
     print("-> [10/12] Direct PHP-FPM FastCGI caching, LSCACHE_ADV_CACHE, ESI & Purge...")

@@ -206,6 +206,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, "internal error", {"Cache-Control": "no-store"})
             return
 
+        if path == "/esi-frag-short":
+            n = inc("esi-frag-short")
+            self._send(200, f"SHORT_FRAG#{n}", {
+                "X-LiteSpeed-Cache-Control": "public,max-age=1",
+                "X-LiteSpeed-Tag": "frag-short",
+            })
+            return
+
+        if path == "/esi-page-shortfrag":
+            n = inc("esi-shortfrag-outer")
+            html = (
+                f"<div>OuterSF #{n}</div>"
+                f"<div><esi:include src='/esi-frag-short' /></div>"
+                f"<p>{'S' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "public,max-age=3600,esi=on",
+                "X-LiteSpeed-Tag": "esi-shortfrag-outer",
+            })
+            return
+
         # 8b) ESI on non-cacheable / bypassed responses: assembly must
         # happen regardless of cacheability or request-bypass reasons.
         if path == "/esi-page-nocache":

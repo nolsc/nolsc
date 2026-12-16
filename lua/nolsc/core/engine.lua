@@ -636,9 +636,10 @@ function M.handle(ctx, is_esi_subrequest)
     -- 6) Stale HIT (SWR window or stale-purged)
     if entry and state == "stale" then
         dbg(cfg, "stale serve uri=", req.uri, " key=", ckey, " esi_sub=", tostring(is_esi_subrequest == true))
-        if not is_esi_subrequest then
-            spawn_swr_revalidation(ckey, req, cfg)
-        end
+        -- ESI fragments revalidate too: build_req_context already mapped
+        -- uri/args/host to the fragment target, so the loopback SWR
+        -- request refreshes the fragment entry in the background.
+        spawn_swr_revalidation(ckey, req, cfg)
         return render_and_send_entry(storage, ckey, entry, "stale", req, cfg, nil, t_start)
     end
 
@@ -662,7 +663,7 @@ function M.handle(ctx, is_esi_subrequest)
             if entry2 and (state2 == "fresh" or state2 == "stale") then
                 dbg(cfg, "miss lock double-check hit uri=", req.uri, " state=", state2, " key=", ckey2)
                 lock:unlock()
-                if state2 == "stale" and not is_esi_subrequest then
+                if state2 == "stale" then
                     spawn_swr_revalidation(ckey2, req, cfg)
                 end
                 return render_and_send_entry(storage, ckey2, entry2, state2 == "fresh" and "hit" or "stale", req, cfg, nil, t_start)
