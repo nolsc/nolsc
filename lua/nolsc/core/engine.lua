@@ -25,6 +25,11 @@ local function dbg(cfg, ...)
     end
 end
 
+-- uri plus raw query args, for debug-log lines keyed by uri=
+local function req_uri(req)
+    return (req.uri or "-") .. ((req.args and req.args ~= "") and ("?" .. req.args) or "")
+end
+
 -- Emit one streamed ESI chunk to the client immediately (chunked).
 local function stream_emit(chunk)
     ngx.print(chunk)
@@ -223,7 +228,7 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
 
     -- Edge 304 conditional hit (for non-ESI responses)
     if not meta.esi and not req.is_esi_subrequest and matches_conditional_304(req, meta) then
-        dbg(cfg, "hit_304 uri=", req.uri, " key=", cache_key, " etag=", meta.etag or "-")
+        dbg(cfg, "hit_304 uri=", req_uri(req), " key=", cache_key, " etag=", meta.etag or "-")
         ngx.status = 304
         copy_response_headers(meta.headers, cfg, extra_set_cookie)
         status_hdr.apply("hit_304", scope_label, cfg, meta)
@@ -255,14 +260,14 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
             status_hdr.apply(cache_status, scope_label, cfg, meta)
             metrics.inc_request(meta.vhost, cache_status, scope_label)
             local n = esi_proc.process_stream(plain, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
-            dbg(cfg, "esi streamed (", cache_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+            dbg(cfg, "esi streamed (", cache_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain, " out_bytes=", n, " enc=identity")
             metrics.observe_latency("edge", ngx.now() - t_start)
             ngx.eof()
             return
         end
         local assembled = esi_proc.process(plain, req.esi_depth or 0, cfg, metrics, req.host)
-        dbg(cfg, "esi assembled (", cache_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+        dbg(cfg, "esi assembled (", cache_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
             " in_bytes=", #plain, " out_bytes=", #assembled)
         if req.method == "HEAD" then
             out_body = ""
@@ -295,7 +300,7 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
                     out_body, out_enc = compression.encode_for_client(plain, target_enc, meta.content_type, cfg)
                     if out_enc == target_enc and cache_status == "hit" then
                         storage:set_variant(cache_key, target_enc, out_body)
-                        dbg(cfg, "variant cached uri=", req.uri, " key=", cache_key, " enc=", target_enc, " bytes=", #out_body)
+                        dbg(cfg, "variant cached uri=", req_uri(req), " key=", cache_key, " enc=", target_enc, " bytes=", #out_body)
                     end
                 end
             end
@@ -320,7 +325,7 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
     status_hdr.apply(cache_status, scope_label, cfg, meta)
     metrics.inc_request(meta.vhost, cache_status, scope_label)
     metrics.observe_latency("edge", ngx.now() - t_start)
-    dbg(cfg, "serve ", cache_status, " uri=", req.uri, (req.args ~= "" and ("?" .. req.args) or ""),
+    dbg(cfg, "serve ", cache_status, " uri=", req_uri(req),
         " key=", cache_key, " scope=", scope_label, " esi=", tostring(meta.esi == true),
         " enc=", out_enc, " bytes=", out_body and #out_body or 0)
 
@@ -345,7 +350,7 @@ local function capture_from_origin(req, cfg, cond_meta)
     ngx.req.set_header("Accept-Encoding", "identity")
     ngx.req.set_header("X-LSCACHE", "on,crawler,esi")
 
-    dbg(cfg, "origin fetch uri=", req.uri, (req.args ~= "" and ("?" .. req.args) or ""),
+    dbg(cfg, "origin fetch uri=", req_uri(req),
         " host=", req.host, " esi_sub=", tostring(req.is_esi_subrequest == true),
         " cond_etag=", cond_meta and cond_meta.etag or "-")
     local res = ngx.location.capture("/_nolsc_origin_capture", {
@@ -369,14 +374,14 @@ local function spawn_swr_revalidation(cache_key, req, cfg)
     if not lock then return end
     local elapsed = lock:lock("reval:" .. cache_key)
     if not elapsed then
-        dbg(cfg, "swr revalidate skipped (already in flight) uri=", req.uri, " key=", cache_key)
+        dbg(cfg, "swr revalidate skipped (already in flight) uri=", req_uri(req), " key=", cache_key)
         return -- another timer already revalidating
     end
-    dbg(cfg, "swr revalidate scheduled uri=", req.uri, " key=", cache_key)
+    dbg(cfg, "swr revalidate scheduled uri=", req_uri(req), " key=", cache_key)
 
     local ok, err = ngx.timer.at(0, function(premature)
         if premature then
-            dbg(cfg, "swr revalidate aborted (premature) uri=", req.uri, " key=", cache_key)
+            dbg(cfg, "swr revalidate aborted (premature) uri=", req_uri(req), " key=", cache_key)
             lock:unlock()
             return
         end
@@ -403,7 +408,7 @@ local function spawn_swr_revalidation(cache_key, req, cfg)
         if not resp then
             ngx.log(ngx.WARN, "nolsc SWR background revalidate failed: ", tostring(rerr))
         else
-            dbg(cfg, "swr revalidated uri=", req.uri, " key=", cache_key,
+            dbg(cfg, "swr revalidated uri=", req_uri(req), " key=", cache_key,
                 " status=", resp.status, " bytes=", resp.body and #resp.body or 0)
         end
         lock:unlock()
@@ -444,17 +449,17 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
         local pscope = priv_session and priv_session.scope or nil
         if parsed.purge_header then
             local n = purger.execute_header(storage, parts.vhost, parsed.purge_header, pscope, now_ts)
-            dbg(cfg, "purge executed (origin header) uri=", req.uri, " purged=", tostring(n))
+            dbg(cfg, "purge executed (origin header) uri=", req_uri(req), " purged=", tostring(n))
         end
         if parsed.purge2_header then
             local n2 = purger.execute_header(storage, parts.vhost, parsed.purge2_header, pscope, now_ts)
-            dbg(cfg, "purge2 executed (origin header) uri=", req.uri, " purged=", tostring(n2))
+            dbg(cfg, "purge2 executed (origin header) uri=", req_uri(req), " purged=", tostring(n2))
         end
     end
 
     local plain_body = compression.decode_origin_body(res.body or "", parsed.headers["content-encoding"], cfg)
     local eval = policy.evaluate_response(res.status, parsed, cfg, req.is_esi_subrequest)
-    dbg(cfg, "origin response uri=", req.uri, " status=", res.status,
+    dbg(cfg, "origin response uri=", req_uri(req), " status=", res.status,
         " scope=", parsed.scope or "-", " ttl=", parsed.ttl or "-",
         " swr=", parsed.swr or "-", " sie=", parsed.sie or "-",
         " esi=", tostring(parsed.esi == true), " tags=", #(parsed.tags or {}),
@@ -527,7 +532,7 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
         if not ok then
             ngx.log(ngx.ERR, "nolsc storage:set failed: ", tostring(serr))
         else
-            dbg(cfg, "stored uri=", req.uri, " key=", stored_key,
+            dbg(cfg, "stored uri=", req_uri(req), " key=", stored_key,
                 " scope=", (eval.scope == "private") and "private" or "public",
                 " ttl=", eval.ttl, " swr=", eval.swr, " sie=", eval.sie,
                 " esi=", tostring(eval.esi == true), " enc=", canonical_enc,
@@ -535,7 +540,7 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
         end
         stored_entry = { meta = meta, body = canonical_body }
     else
-        dbg(cfg, "not stored uri=", req.uri, " reason=", eval.reason or "-",
+        dbg(cfg, "not stored uri=", req_uri(req), " reason=", eval.reason or "-",
             " esi=", tostring((parsed.esi or eval.esi) == true))
     end
 
@@ -544,7 +549,7 @@ end
 
 local function handle_purge_http(storage, req, parts, cookies_map, cfg)
     if not is_authorized_purge(req, cfg) then
-        dbg(cfg, "http purge FORBIDDEN uri=", req.uri)
+        dbg(cfg, "http purge FORBIDDEN uri=", req_uri(req))
         ngx.status = 403
         ngx.header["Content-Type"] = "application/json"
         ngx.say(cjson.encode({ ok = false, error = "forbidden" }))
@@ -560,7 +565,7 @@ local function handle_purge_http(storage, req, parts, cookies_map, cfg)
             { scope = "public", mode = "hard", kind = "url", target = parts.url_key },
         }, pscope, ngx.time())
     end
-    dbg(cfg, "http purge uri=", req.uri, " purged=", tostring(count), " url_key=", parts.url_key)
+    dbg(cfg, "http purge uri=", req_uri(req), " purged=", tostring(count), " url_key=", parts.url_key)
     ngx.status = 200
     ngx.header["Content-Type"] = "application/json"
     ngx.say(cjson.encode({ ok = true, purged = count, url = parts.url_key }))
@@ -593,15 +598,15 @@ function M.handle(ctx, is_esi_subrequest)
         then
             priv_session = key_mod.resolve_private_session(cookies_map, cfg)
         end
-        dbg(cfg, "background revalidate start uri=", req.uri)
+        dbg(cfg, "background revalidate start uri=", req_uri(req))
         local res = capture_from_origin(req, cfg, nil)
         if res and res.status < 500 then
             process_origin_response(storage, res, req, parts, cookies_map, priv_session, cfg, ngx.time())
-            dbg(cfg, "background revalidate done uri=", req.uri, " status=", res.status)
+            dbg(cfg, "background revalidate done uri=", req_uri(req), " status=", res.status)
             ngx.status = 204
             return ngx.exit(204)
         end
-        dbg(cfg, "background revalidate FAILED uri=", req.uri, " status=", res and res.status or 502)
+        dbg(cfg, "background revalidate FAILED uri=", req_uri(req), " status=", res and res.status or 502)
         ngx.status = res and res.status or 502
         return ngx.exit(ngx.status)
     end
@@ -617,7 +622,7 @@ function M.handle(ctx, is_esi_subrequest)
     local bypass, bypass_reason = policy.should_bypass_request(req, cookies_map, cfg)
     local skip_lookup = false
     if bypass and policy.is_hard_bypass(bypass_reason) then
-        dbg(cfg, "hard bypass reason=", bypass_reason, " method=", req.method, " uri=", req.uri,
+        dbg(cfg, "hard bypass reason=", bypass_reason, " method=", req.method, " uri=", req_uri(req),
             " esi_sub=", tostring(is_esi_subrequest == true), " -> upstream_pass/raw capture")
         status_hdr.apply("bypass", "public", cfg, nil)
         metrics.inc_request(parts.vhost, "bypass", "public")
@@ -630,7 +635,7 @@ function M.handle(ctx, is_esi_subrequest)
         return ngx.exec("@nolsc_upstream_pass")
     elseif bypass then
         skip_lookup = true
-        dbg(cfg, "soft bypass reason=", bypass_reason, " method=", req.method, " uri=", req.uri,
+        dbg(cfg, "soft bypass reason=", bypass_reason, " method=", req.method, " uri=", req_uri(req),
             " esi_sub=", tostring(is_esi_subrequest == true), " -> skip lookup, fetch+store+esi like MISS")
     end
 
@@ -647,7 +652,7 @@ function M.handle(ctx, is_esi_subrequest)
     local ckey, entry, state, _vary
     if not skip_lookup then
         ckey, entry, state, _vary = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now_ts)
-        dbg(cfg, "lookup uri=", req.uri, " state=", state, " key=", ckey,
+        dbg(cfg, "lookup uri=", req_uri(req), " state=", state, " key=", ckey,
             " private=", tostring(priv_session ~= nil), " esi_sub=", tostring(is_esi_subrequest == true))
     end
 
@@ -658,7 +663,7 @@ function M.handle(ctx, is_esi_subrequest)
 
     -- 6) Stale HIT (SWR window or stale-purged)
     if entry and state == "stale" then
-        dbg(cfg, "stale serve uri=", req.uri, " key=", ckey, " esi_sub=", tostring(is_esi_subrequest == true))
+        dbg(cfg, "stale serve uri=", req_uri(req), " key=", ckey, " esi_sub=", tostring(is_esi_subrequest == true))
         -- ESI fragments revalidate too: build_req_context already mapped
         -- uri/args/host to the fragment target, so the loopback SWR
         -- request refreshes the fragment entry in the background.
@@ -679,12 +684,12 @@ function M.handle(ctx, is_esi_subrequest)
         local elapsed, lerr = lock:lock("miss:" .. ckey)
         if elapsed then
             locked = true
-            dbg(cfg, "miss lock acquired uri=", req.uri, " key=", ckey)
+            dbg(cfg, "miss lock acquired uri=", req_uri(req), " key=", ckey)
             -- Double-check storage in case another request just populated it
             local now2 = ngx.time()
             local ckey2, entry2, state2 = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now2)
             if entry2 and (state2 == "fresh" or state2 == "stale") then
-                dbg(cfg, "miss lock double-check hit uri=", req.uri, " state=", state2, " key=", ckey2)
+                dbg(cfg, "miss lock double-check hit uri=", req_uri(req), " state=", state2, " key=", ckey2)
                 lock:unlock()
                 if state2 == "stale" then
                     spawn_swr_revalidation(ckey2, req, cfg)
@@ -699,7 +704,7 @@ function M.handle(ctx, is_esi_subrequest)
     local ok_exec, exec_err = pcall(function()
         local res = capture_from_origin(req, cfg, nil)
         if not res or res.status >= 500 then
-            dbg(cfg, "origin fetch failed uri=", req.uri, " status=", res and res.status or 502,
+            dbg(cfg, "origin fetch failed uri=", req_uri(req), " status=", res and res.status or 502,
                 " sie_fallback=", tostring(entry ~= nil and (state == "sie_only" or state == "stale")))
             -- Stale-If-Error fallback
             if entry and (state == "sie_only" or state == "stale") then
@@ -737,7 +742,7 @@ function M.handle(ctx, is_esi_subrequest)
             status_hdr.apply(out_status, scope_label, cfg, nil)
             metrics.inc_request(parts.vhost, out_status, scope_label)
             local n = esi_proc.process_stream(plain_body, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
-            dbg(cfg, "esi streamed (", out_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+            dbg(cfg, "esi streamed (", out_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain_body, " out_bytes=", n, " enc=identity",
                 " soft_bypass=", tostring(skip_lookup == true))
             metrics.observe_latency("origin", ngx.now() - t_start)
@@ -750,7 +755,7 @@ function M.handle(ctx, is_esi_subrequest)
         -- non-cacheable returns; parsed.esi is the direct source).
         if (parsed.esi or eval.esi) and cfg.esi and cfg.esi.enabled ~= false then
             final_body = esi_proc.process(plain_body, req.esi_depth or 0, cfg, metrics, req.host)
-            dbg(cfg, "esi assembled (", out_status, ") uri=", req.uri, " depth=", req.esi_depth or 0,
+            dbg(cfg, "esi assembled (", out_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain_body, " out_bytes=", #final_body)
         end
 
@@ -779,7 +784,7 @@ function M.handle(ctx, is_esi_subrequest)
         status_hdr.apply(out_status, scope_label, cfg, nil)
         metrics.inc_request(parts.vhost, out_status, scope_label)
         metrics.observe_latency("origin", ngx.now() - t_start)
-        dbg(cfg, "serve-from-origin ", out_status, " uri=", req.uri,
+        dbg(cfg, "serve-from-origin ", out_status, " uri=", req_uri(req),
             " scope=", scope_label, " cacheable=", tostring(eval.cacheable == true),
             " esi=", tostring((parsed.esi or eval.esi) == true), " enc=", out_enc,
             " bytes=", #final_body, " soft_bypass=", tostring(skip_lookup == true))
@@ -809,11 +814,11 @@ function M.handle_bypass_headers(ctx)
         local pscope = key_mod.resolve_private_session(cookies_map, cfg).scope
         if purge_hdr and purge_hdr ~= "" then
             local n = purger.execute_header(ctx.storage, host, purge_hdr, pscope, ngx.time())
-            dbg(cfg, "purge executed (bypass response header) uri=", ngx.var.uri or "-", " purged=", tostring(n))
+            dbg(cfg, "purge executed (bypass response header) uri=", (ngx.var.uri or "-") .. (ngx.var.args and ngx.var.args ~= "" and ("?" .. ngx.var.args) or ""), " purged=", tostring(n))
         end
         if purge2_hdr and purge2_hdr ~= "" then
             local n2 = purger.execute_header(ctx.storage, host, purge2_hdr, pscope, ngx.time())
-            dbg(cfg, "purge2 executed (bypass response header) uri=", ngx.var.uri or "-", " purged=", tostring(n2))
+            dbg(cfg, "purge2 executed (bypass response header) uri=", (ngx.var.uri or "-") .. (ngx.var.args and ngx.var.args ~= "" and ("?" .. ngx.var.args) or ""), " purged=", tostring(n2))
         end
     end
     if not (cfg.cache and cfg.cache.debug_headers) then
