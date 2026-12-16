@@ -245,6 +245,24 @@ do
     local s_charlie = key_mod.resolve_private_session(
         { PHPSESSID = "charlie", nolsc_priv = s_alice1.issue_cookie_value }, cfg)
     assert_true(s_charlie.scope ~= s_alice1.scope, "CMS change rotates scope")
+    -- Injected override (parent ESI handler -> fragment): a verified
+    -- signed value pins the same priv_id with no cookies at all.
+    local s_ov1 = key_mod.resolve_private_session({}, cfg, s_alice1.cookie_value)
+    local s_ov2 = key_mod.resolve_private_session({}, cfg, s_alice1.cookie_value)
+    assert_eq(s_ov1.scope, s_ov2.scope)
+    assert_eq(s_ov1.priv_id, s_alice1.priv_id)
+    assert_true(s_ov1.issue_cookie_name == nil, "override -> not re-issued")
+    -- Shared guest scope (anon_private_shared): cookie-less resolutions
+    -- are stable and issue nothing; CMS cookies still take precedence.
+    local cfg_shared = require("nolsc.config").defaults()
+    cfg_shared.cache.anon_private_shared = true
+    local sh1 = key_mod.resolve_private_session({}, cfg_shared)
+    local sh2 = key_mod.resolve_private_session({}, cfg_shared)
+    assert_eq(sh1.scope, sh2.scope)
+    assert_true(sh1.issue_cookie_name == nil, "shared guest -> no cookie issued")
+    assert_eq(key_mod.verify_priv_cookie(sh1.cookie_value, cfg_shared.hmac_secret), sh1.priv_id)
+    local sh_cms = key_mod.resolve_private_session({ PHPSESSID = "alice" }, cfg_shared)
+    assert_true(sh_cms.scope ~= sh1.scope, "CMS session takes precedence over shared guest")
     -- (No-session-material random generation is not unit-tested here:
     -- it reads ngx.var, unavailable in the standalone resty context.)
 

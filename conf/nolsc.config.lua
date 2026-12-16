@@ -31,6 +31,7 @@ return {
         litespeed_compat_headers = true,
         debug_headers = false,
         debug_logs = false,
+        anon_private_shared = false,
         vary_webp = true,
         vary_mobile = true,
         vary_lscache_cookie = "_lscache_vary",

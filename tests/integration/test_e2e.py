@@ -531,6 +531,21 @@ def test_09_parallel_esi():
     st, hq3, _sc, bq3 = req(PROXY_PORT, "/esi-page", headers={"Cookie": f"PHPSESSID={ub}"})
     assert f"PRIV_FRAG_user={ub}#2" in bq3.decode()
 
+    # (j) Cookie-less (guest) private fragments: the outer handler
+    # resolves a priv session, injects it into fragment subrequests,
+    # and issues nolsc_priv on the outer response; presenting that
+    # cookie on the next assembly HITs the private fragment.
+    reset_all()
+    st, hj1, scj1, bj1 = req(PROXY_PORT, "/esi-page")
+    txtj1 = bj1.decode()
+    assert "PRIV_FRAG_user=guest#1" in txtj1 and "<esi:" not in txtj1
+    priv_j = next((c.split(";", 1)[0] for c in scj1 if c.startswith("nolsc_priv=")), None)
+    assert priv_j, "guest ESI assembly must issue nolsc_priv on outer response"
+    st, hj2, _sc, bj2 = req(PROXY_PORT, "/esi-page", headers={"Cookie": priv_j})
+    txtj2 = bj2.decode()
+    assert hj2["x-nolsc-cache"] == "hit" and "PRIV_FRAG_user=guest#1" in txtj2, txtj2[:200]
+    assert origin_stats().get("esi-priv") == 1, origin_stats()
+
 
 def test_10_php_fastcgi():
     print("-> [10/12] Direct PHP-FPM FastCGI caching, LSCACHE_ADV_CACHE, ESI & Purge...")

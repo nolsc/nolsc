@@ -30,11 +30,17 @@ function M.verify_priv_cookie(cookie_val, hmac_secret)
     return nil
 end
 
-function M.resolve_private_session(cookies_map, cfg)
+-- priv_override: signed nolsc_priv value injected by the parent ESI
+-- handler (or SWR revalidation) so fragments share the outer session.
+-- cookie_value in the result is always the signed priv_id (for such
+-- injection); issue_cookie_* are only set when this resolution minted
+-- the id and it should be Set-Cookied to the client.
+function M.resolve_private_session(cookies_map, cfg, priv_override)
     local cache_cfg = cfg.cache or {}
     local cookie_name = cache_cfg.private_session_cookie or "nolsc_priv"
     local raw_priv = cookies_map[cookie_name]
     local priv_id = M.verify_priv_cookie(raw_priv, cfg.hmac_secret)
+        or M.verify_priv_cookie(priv_override, cfg.hmac_secret)
     local newly_issued = nil
 
     local cms_parts = str.glob_match_cookie_keys(cookies_map, cache_cfg.cms_session_cookies or {})
@@ -44,14 +50,17 @@ function M.resolve_private_session(cookies_map, cfg)
         -- CMS session cookies when present. Private ESI fragments are
         -- subrequests and never get a nolsc_priv issued to the client,
         -- so a random id here would re-scope every assembly and stored
-        -- private fragments could never be looked up again. Clients with
-        -- no session material at all keep the random + issue-cookie flow.
+        -- private fragments could never be looked up again.
         if #cms_parts > 0 then
             priv_id = str.sha256_hex("nolsc-cms:" .. table.concat(cms_parts, ";")):sub(1, 32)
+            newly_issued = M.sign_priv_id(priv_id, cfg.hmac_secret)
+        elseif cache_cfg.anon_private_shared then
+            -- Opt-in: all cookie-less clients share one guest scope.
+            priv_id = str.sha256_hex("nolsc-anon-shared"):sub(1, 32)
         else
             priv_id = generate_random_hex(16)
+            newly_issued = M.sign_priv_id(priv_id, cfg.hmac_secret)
         end
-        newly_issued = M.sign_priv_id(priv_id, cfg.hmac_secret)
     end
 
     local combined = priv_id .. "|" .. table.concat(cms_parts, ";")
@@ -61,6 +70,7 @@ function M.resolve_private_session(cookies_map, cfg)
         priv_id = priv_id,
         effective_sid = effective_sid,
         scope = "private:" .. effective_sid,
+        cookie_value = M.sign_priv_id(priv_id, cfg.hmac_secret),
         issue_cookie_name = newly_issued and cookie_name or nil,
         issue_cookie_value = newly_issued,
     }

@@ -111,6 +111,11 @@ local function build_req_context(is_esi)
         end
         esi_depth = tonumber(ngx.var.nolsc_esi_depth) or 1
     end
+    local esi_priv_cookie = nil
+    if is_esi then
+        local pv = ngx.var.nolsc_esi_priv
+        if pv and pv ~= "" then esi_priv_cookie = pv end
+    end
 
     -- Strip port from host if needed or keep full host? Keep lowercase host without default port.
     host = str.lower(host)
@@ -125,7 +130,28 @@ local function build_req_context(is_esi)
         raw_headers = raw_headers,
         is_esi_subrequest = is_esi == true,
         esi_depth = esi_depth,
+        esi_priv_cookie = esi_priv_cookie,
     }
+end
+
+-- Private session for an ESI assembly: reuse the handler's session when
+-- present, else resolve from cookies + any parent-injected priv value
+-- (cookie-less clients get the outer handler's injected session, so
+-- fragments store/lookup under one stable scope).
+local function priv_for_esi(req, cfg, cookies_map, priv_session)
+    if priv_session then return priv_session end
+    return key_mod.resolve_private_session(
+        cookies_map or str.parse_cookies(req.headers["cookie"]), cfg, req.esi_priv_cookie)
+end
+
+-- Set-Cookie value issuing a freshly minted priv session on an outer
+-- (non-subrequest) response, or nil when not applicable/already issued.
+local function priv_issue_cookie(req, cfg, priv_session)
+    if priv_session and priv_session.issue_cookie_name and not req.is_esi_subrequest then
+        return key_mod.format_priv_set_cookie(
+            priv_session.issue_cookie_name, priv_session.issue_cookie_value, cfg, req.scheme == "https")
+    end
+    return nil
 end
 
 local function get_storage(ctx)
@@ -222,7 +248,7 @@ local function copy_response_headers(meta_headers, cfg, extra_set_cookie)
     end
 end
 
-local function render_and_send_entry(storage, cache_key, entry, cache_status, req, cfg, extra_set_cookie, t_start)
+local function render_and_send_entry(storage, cache_key, entry, cache_status, req, cfg, extra_set_cookie, t_start, priv_session)
     local meta = entry.meta
     local scope_label = (meta.scope and meta.scope:sub(1, 8) == "private:") and "private" or "public"
 
@@ -249,24 +275,29 @@ local function render_and_send_entry(storage, cache_key, entry, cache_status, re
     if meta.esi and cfg.esi and cfg.esi.enabled ~= false then
         -- Decode canonical zstd -> expand parallel ESI -> recompress for client
         local plain = compression.decode_canonical(entry.body, meta.encoding, cfg)
+        local eff_priv = priv_for_esi(req, cfg, nil, priv_session)
+        local priv_val = eff_priv and eff_priv.cookie_value or nil
         if not req.is_esi_subrequest and req.method ~= "HEAD" then
             -- Stream outermost ESI responses segment-by-segment (identity;
             -- the one-shot edge compressor cannot compress incrementally).
             -- Headers/status go first so fragments emit as they resolve.
             ngx.status = meta.status or 200
-            copy_response_headers(meta.headers, cfg, extra_set_cookie)
+            copy_response_headers(meta.headers, cfg, extra_set_cookie or priv_issue_cookie(req, cfg, eff_priv))
             ngx.header["Content-Length"] = nil
             ngx.header["Content-Encoding"] = nil
             status_hdr.apply(cache_status, scope_label, cfg, meta)
             metrics.inc_request(meta.vhost, cache_status, scope_label)
-            local n = esi_proc.process_stream(plain, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
+            local n = esi_proc.process_stream(plain, req.esi_depth or 0, cfg, metrics, req.host, stream_emit, priv_val)
             dbg(cfg, "esi streamed (", cache_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain, " out_bytes=", n, " enc=identity")
             metrics.observe_latency("edge", ngx.now() - t_start)
             ngx.eof()
             return
         end
-        local assembled = esi_proc.process(plain, req.esi_depth or 0, cfg, metrics, req.host)
+        if not extra_set_cookie then
+            extra_set_cookie = priv_issue_cookie(req, cfg, eff_priv)
+        end
+        local assembled = esi_proc.process(plain, req.esi_depth or 0, cfg, metrics, req.host, priv_val)
         dbg(cfg, "esi assembled (", cache_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
             " in_bytes=", #plain, " out_bytes=", #assembled)
         if req.method == "HEAD" then
@@ -369,7 +400,7 @@ local function capture_from_origin(req, cfg, cond_meta)
     return res
 end
 
-local function spawn_swr_revalidation(cache_key, req, cfg)
+local function spawn_swr_revalidation(cache_key, req, cfg, priv_session)
     local lock = resty_lock:new("nolsc_locks", { exptime = 30, timeout = 0 })
     if not lock then return end
     local elapsed = lock:lock("reval:" .. cache_key)
@@ -396,6 +427,11 @@ local function spawn_swr_revalidation(cache_key, req, cfg)
         reval_headers["X-NoLSC-Revalidate"] = cfg.internal_secret
         reval_headers["X-NoLSC-Orig-Scheme"] = req.scheme
         reval_headers["Accept-Encoding"] = "identity"
+        -- Preserve the private scope across the loopback hop (the
+        -- revalidate handler resolves the session from this override).
+        if priv_session and priv_session.cookie_value then
+            reval_headers["X-NoLSC-Priv"] = priv_session.cookie_value
+        end
 
         local full_uri = req.uri .. (req.args ~= "" and ("?" .. req.args) or "")
         local url = "http://127.0.0.1:" .. tostring(cfg.loopback_port or 8080) .. full_uri
@@ -600,10 +636,11 @@ function M.handle(ctx, is_esi_subrequest)
         end
         local priv_session = nil
         local cache_cfg = cfg.cache or {}
-        if cookies_map[cache_cfg.private_session_cookie or "nolsc_priv"]
+        local priv_override = req.headers["x-nolsc-priv"]
+        if cookies_map[cache_cfg.private_session_cookie or "nolsc_priv"] or priv_override
             or #str.glob_match_cookie_keys(cookies_map, cache_cfg.cms_session_cookies or {}) > 0
         then
-            priv_session = key_mod.resolve_private_session(cookies_map, cfg)
+            priv_session = key_mod.resolve_private_session(cookies_map, cfg, priv_override)
         end
         dbg(cfg, "background revalidate start uri=", req_uri(req))
         local res = capture_from_origin(req, cfg, nil)
@@ -646,13 +683,14 @@ function M.handle(ctx, is_esi_subrequest)
             " esi_sub=", tostring(is_esi_subrequest == true), " -> skip lookup, fetch+store+esi like MISS")
     end
 
-    -- 4) Private Session Check (only create/check if client has nolsc_priv or CMS session cookie)
+    -- 4) Private Session Check (only create/check if client has nolsc_priv
+    -- or CMS session cookie, or a parent ESI handler injected a priv value)
     local cache_cfg = cfg.cache or {}
     local priv_session = nil
     local has_priv_cookie = cookies_map[cache_cfg.private_session_cookie or "nolsc_priv"] ~= nil
     local has_cms_cookie = #str.glob_match_cookie_keys(cookies_map, cache_cfg.cms_session_cookies or {}) > 0
-    if has_priv_cookie or has_cms_cookie then
-        priv_session = key_mod.resolve_private_session(cookies_map, cfg)
+    if has_priv_cookie or has_cms_cookie or req.esi_priv_cookie then
+        priv_session = key_mod.resolve_private_session(cookies_map, cfg, req.esi_priv_cookie)
     end
 
     local now_ts = ngx.time()
@@ -665,7 +703,7 @@ function M.handle(ctx, is_esi_subrequest)
 
     -- 5) Fresh HIT
     if entry and state == "fresh" then
-        return render_and_send_entry(storage, ckey, entry, "hit", req, cfg, nil, t_start)
+        return render_and_send_entry(storage, ckey, entry, "hit", req, cfg, nil, t_start, priv_session)
     end
 
     -- 6) Stale HIT (SWR window or stale-purged)
@@ -674,8 +712,8 @@ function M.handle(ctx, is_esi_subrequest)
         -- ESI fragments revalidate too: build_req_context already mapped
         -- uri/args/host to the fragment target, so the loopback SWR
         -- request refreshes the fragment entry in the background.
-        spawn_swr_revalidation(ckey, req, cfg)
-        return render_and_send_entry(storage, ckey, entry, "stale", req, cfg, nil, t_start)
+        spawn_swr_revalidation(ckey, req, cfg, priv_session)
+        return render_and_send_entry(storage, ckey, entry, "stale", req, cfg, nil, t_start, priv_session)
     end
 
     -- 7) MISS -> Singleflight Stampede Lock
@@ -699,9 +737,9 @@ function M.handle(ctx, is_esi_subrequest)
                 dbg(cfg, "miss lock double-check hit uri=", req_uri(req), " state=", state2, " key=", ckey2)
                 lock:unlock()
                 if state2 == "stale" then
-                    spawn_swr_revalidation(ckey2, req, cfg)
+                    spawn_swr_revalidation(ckey2, req, cfg, priv_session)
                 end
-                return render_and_send_entry(storage, ckey2, entry2, state2 == "fresh" and "hit" or "stale", req, cfg, nil, t_start)
+                return render_and_send_entry(storage, ckey2, entry2, state2 == "fresh" and "hit" or "stale", req, cfg, nil, t_start, priv_session)
             end
         else
             ngx.log(ngx.WARN, "nolsc miss lock timeout: ", tostring(lerr))
@@ -716,7 +754,7 @@ function M.handle(ctx, is_esi_subrequest)
             -- Stale-If-Error fallback
             if entry and (state == "sie_only" or state == "stale") then
                 if locked and lock then lock:unlock(); locked = false end
-                return render_and_send_entry(storage, ckey, entry, "stale", req, cfg, nil, t_start)
+                return render_and_send_entry(storage, ckey, entry, "stale", req, cfg, nil, t_start, priv_session)
             end
             if locked and lock then lock:unlock(); locked = false end
             ngx.status = res and res.status or 502
@@ -727,6 +765,9 @@ function M.handle(ctx, is_esi_subrequest)
             return
         end
 
+        -- Resolve once up-front so a private outer page and its ESI
+        -- fragments share one scope (injected into subrequests below).
+        priv_session = priv_for_esi(req, cfg, cookies_map, priv_session)
         local eval, parsed, plain_body, _skey, _sentry, extra_sc =
             process_origin_response(storage, res, req, parts, cookies_map, priv_session, cfg, ngx.time())
 
@@ -743,12 +784,14 @@ function M.handle(ctx, is_esi_subrequest)
         if (parsed.esi or eval.esi) and cfg.esi and cfg.esi.enabled ~= false
             and not req.is_esi_subrequest and req.method ~= "HEAD" then
             ngx.status = res.status
-            copy_response_headers(str.headers_to_pairs(res.header or {}), cfg, extra_sc)
+            copy_response_headers(str.headers_to_pairs(res.header or {}), cfg,
+                extra_sc or priv_issue_cookie(req, cfg, priv_session))
             ngx.header["Content-Length"] = nil
             ngx.header["Content-Encoding"] = nil
             status_hdr.apply(out_status, scope_label, cfg, nil)
             metrics.inc_request(parts.vhost, out_status, scope_label)
-            local n = esi_proc.process_stream(plain_body, req.esi_depth or 0, cfg, metrics, req.host, stream_emit)
+            local n = esi_proc.process_stream(plain_body, req.esi_depth or 0, cfg, metrics, req.host, stream_emit,
+                priv_session and priv_session.cookie_value)
             dbg(cfg, "esi streamed (", out_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain_body, " out_bytes=", n, " enc=identity",
                 " soft_bypass=", tostring(skip_lookup == true))
@@ -761,7 +804,11 @@ function M.handle(ctx, is_esi_subrequest)
         -- response is not cacheable (eval.esi is also propagated on
         -- non-cacheable returns; parsed.esi is the direct source).
         if (parsed.esi or eval.esi) and cfg.esi and cfg.esi.enabled ~= false then
-            final_body = esi_proc.process(plain_body, req.esi_depth or 0, cfg, metrics, req.host)
+            final_body = esi_proc.process(plain_body, req.esi_depth or 0, cfg, metrics, req.host,
+                priv_session and priv_session.cookie_value)
+            if not extra_sc then
+                extra_sc = priv_issue_cookie(req, cfg, priv_session)
+            end
             dbg(cfg, "esi assembled (", out_status, ") uri=", req_uri(req), " depth=", req.esi_depth or 0,
                 " in_bytes=", #plain_body, " out_bytes=", #final_body)
         end

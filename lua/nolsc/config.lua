@@ -35,6 +35,7 @@ function M.defaults()
             litespeed_compat_headers = true,
             debug_headers = false,
             debug_logs = false, -- emit [cache] action logs (hit/miss/store/bypass/revalidate/ESI) at INFO
+            anon_private_shared = false, -- true: cookie-less clients share one private scope (guest); false: per-client nolsc_priv injected through ESI
             cacheable_methods = { GET = true, HEAD = true },
             cacheable_statuses = { [200] = true, [203] = true, [206] = true, [300] = true, [301] = true, [404] = true, [410] = true },
             bypass_uri_patterns = {

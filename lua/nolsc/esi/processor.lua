@@ -45,7 +45,7 @@ end
 -- URI/args/host and per-fragment cache overrides travel as vars (the
 -- capture options' `vars`), which the subrequest location reads via
 -- $nolsc_esi_*; capture_multi/capture both clone parent headers.
-local function build_subrequest_opts(path, args, sub_headers, host_hdr, depth)
+local function build_subrequest_opts(path, args, sub_headers, host_hdr, depth, priv_cookie_value)
     return {
         method = ngx.HTTP_GET,
         args = args,
@@ -59,6 +59,9 @@ local function build_subrequest_opts(path, args, sub_headers, host_hdr, depth)
             nolsc_esi_cc = sub_headers["X-NoLSC-ESI-Cache-Control"] or "",
             nolsc_esi_tag = sub_headers["X-NoLSC-ESI-Cache-Tag"] or "",
             nolsc_esi_ttl = sub_headers["X-NoLSC-ESI-TTL"] or "",
+            -- Parent private session, so cookie-less clients' fragments
+            -- store/lookup under one stable scope across assemblies.
+            nolsc_esi_priv = priv_cookie_value or "",
         },
     }
 end
@@ -70,7 +73,7 @@ end
 -- cache-control/tag/ttl overrides) share a single req_idx/fetch; every
 -- occurrence still renders the reused body (onerror stays per-occurrence).
 -- Returns (include_reqs, include_meta, coalesced_count).
-local function collect_includes(html, plan, cfg, host_hdr, depth)
+local function collect_includes(html, plan, cfg, host_hdr, depth, priv_cookie_value)
     local inline_blocks = {}
     local include_reqs = {}
     local include_meta = {}
@@ -121,7 +124,7 @@ local function collect_includes(html, plan, cfg, host_hdr, depth)
                     local req_idx = #include_reqs + 1
                     seen[dkey] = req_idx
                     include_reqs[req_idx] = {
-                        opts = build_subrequest_opts(path, args, sub_headers, host_hdr, depth),
+                        opts = build_subrequest_opts(path, args, sub_headers, host_hdr, depth, priv_cookie_value),
                         src = clean_src_or_err,
                     }
                     include_meta[idx] = {
@@ -143,7 +146,7 @@ local function collect_includes(html, plan, cfg, host_hdr, depth)
     return include_reqs, include_meta, coalesced
 end
 
-function M.process(html, depth, cfg, metrics, host_hdr)
+function M.process(html, depth, cfg, metrics, host_hdr, priv_cookie_value)
     if not html or html == "" then
         return ""
     end
@@ -162,7 +165,7 @@ function M.process(html, depth, cfg, metrics, host_hdr)
         return html
     end
 
-    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth)
+    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth, priv_cookie_value)
 
     -- Dispatch: exactly one unique fetch uses a single capture;
     -- multiple unique includes run concurrently via capture_multi.
@@ -225,7 +228,7 @@ end
 -- literals immediately, each fragment as soon as its thread finishes
 -- (later fragments keep running meanwhile). Returns total bytes emitted.
 -- Falls back to sequential single captures if thread spawn is unavailable.
-function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
+function M.process_stream(html, depth, cfg, metrics, host_hdr, emit, priv_cookie_value)
     if not html or html == "" then
         return 0
     end
@@ -246,7 +249,7 @@ function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
         return #html
     end
 
-    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth)
+    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth, priv_cookie_value)
     local vhost = host_hdr or "default"
 
     local threads = {}
