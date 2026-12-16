@@ -214,6 +214,41 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/esi-frag-dup":
+            n = inc("esi-frag-dup")
+            self._send(200, f"DUP_FRAG#{n}", {
+                "X-LiteSpeed-Cache-Control": "no-cache",
+            })
+            return
+
+        if path == "/esi-page-dup":
+            n = inc("esi-dup-outer")
+            html = (
+                f"<div>DupOuter #{n}</div>"
+                f"<div><esi:include src='/esi-frag-dup' /></div>"
+                f"<div><esi:include src='/esi-frag-dup' /></div>"
+                f"<div><esi:include src='/esi-frag-dup' /></div>"
+                f"<p>{'D' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "public,max-age=3600,esi=on",
+                "X-LiteSpeed-Tag": "esi-dup-outer",
+            })
+            return
+
+        if path == "/esi-page-dupouter":
+            n = inc("esi-dupouter")
+            html = (
+                f"<div>DupOuterOuter #{n}</div>"
+                f"<div><esi:include src='/esi-page-dup' /></div>"
+                f"<p>{'O' * 300}</p>"
+            )
+            self._send(200, html, {
+                "X-LiteSpeed-Cache-Control": "public,max-age=3600,esi=on",
+                "X-LiteSpeed-Tag": "esi-dupouter",
+            })
+            return
+
         if path == "/esi-frag-slow":
             n = inc("esi-frag-slow")
             time.sleep(0.6)

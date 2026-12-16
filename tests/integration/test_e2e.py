@@ -470,6 +470,28 @@ def test_09_parallel_esi():
     assert "SlowOuter #1 PREFIX" in txtstream2 and "SLOW_FRAG#1" in txtstream2
     assert "content-encoding" not in hstream2
 
+    # (h) Request coalescing: identical <esi:include>s in one page must
+    # fetch exactly once (here: no-cache fragment, so origin counter is
+    # ground truth), in both streamed (outermost) and buffered (nested
+    # fragment) assembly contexts.
+    reset_all()
+    st, hd1, _sc, bd1 = req(PROXY_PORT, "/esi-page-dup")
+    txtd1 = bd1.decode()
+    assert st == 200 and "DupOuter #1" in txtd1 and "<esi:" not in txtd1
+    assert txtd1.count("DUP_FRAG#1") == 3, txtd1[:200]
+    assert origin_stats().get("esi-frag-dup") == 1, origin_stats()
+    # Outer HIT: assembly re-runs, coalescing still fetches the no-cache
+    # fragment exactly once per assembly (#2, three occurrences).
+    st, hd2, _sc, bd2 = req(PROXY_PORT, "/esi-page-dup")
+    txtd2 = bd2.decode()
+    assert txtd2.count("DUP_FRAG#2") == 3 and origin_stats().get("esi-frag-dup") == 2
+    # Nested: /esi-page-dup assembled inside a fragment (buffered path).
+    st, hd3, _sc, bd3 = req(PROXY_PORT, "/esi-page-dupouter")
+    txtd3 = bd3.decode()
+    assert "DupOuterOuter #1" in txtd3 and "<esi:" not in txtd3
+    assert txtd3.count("DUP_FRAG#3") == 3, txtd3[:200]
+    assert origin_stats().get("esi-frag-dup") == 3
+
 
 def test_10_php_fastcgi():
     print("-> [10/12] Direct PHP-FPM FastCGI caching, LSCACHE_ADV_CACHE, ESI & Purge...")

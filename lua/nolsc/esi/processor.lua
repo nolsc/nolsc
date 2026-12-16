@@ -66,10 +66,16 @@ end
 -- Walk the plan once, classifying each include as inline-satisfied,
 -- blocked (SSRF guard), or fetchable. Fetchable includes become
 -- include_reqs entries ({opts, src}) indexed via include_meta[idx].req_idx.
+-- Request coalescing: identical includes (same cleaned src and same
+-- cache-control/tag/ttl overrides) share a single req_idx/fetch; every
+-- occurrence still renders the reused body (onerror stays per-occurrence).
+-- Returns (include_reqs, include_meta, coalesced_count).
 local function collect_includes(html, plan, cfg, host_hdr, depth)
     local inline_blocks = {}
     local include_reqs = {}
     local include_meta = {}
+    local seen = {}
+    local coalesced = 0
 
     for idx, seg in ipairs(plan.segments or {}) do
         if seg.kind == "inline" and seg.name ~= "" then
@@ -78,11 +84,22 @@ local function collect_includes(html, plan, cfg, host_hdr, depth)
             local ok_src, clean_src_or_err = is_allowed_src(seg.src, cfg)
             if ok_src then
                 local path, args = split_path_args(clean_src_or_err)
+                local dkey = clean_src_or_err .. "\31" .. (seg.cache_control or "")
+                    .. "\31" .. (seg.cache_tag or "") .. "\31" .. tostring(seg.ttl or "")
                 -- Check if inline block already satisfies this include
                 if inline_blocks[seg.src] or inline_blocks[path] then
                     include_meta[idx] = {
                         inline_body = inline_blocks[seg.src] or inline_blocks[path],
                     }
+                elseif seen[dkey] then
+                    -- Duplicate include: reuse the single fetch for this src.
+                    include_meta[idx] = {
+                        req_idx = seen[dkey],
+                        onerror = seg.onerror,
+                        src = clean_src_or_err,
+                        coalesced = true,
+                    }
+                    coalesced = coalesced + 1
                 else
                     local sub_headers = {
                         ["X-NoLSC-ESI-Depth"] = tostring(depth + 1),
@@ -102,6 +119,7 @@ local function collect_includes(html, plan, cfg, host_hdr, depth)
                         sub_headers["X-NoLSC-ESI-TTL"] = tostring(seg.ttl)
                     end
                     local req_idx = #include_reqs + 1
+                    seen[dkey] = req_idx
                     include_reqs[req_idx] = {
                         opts = build_subrequest_opts(path, args, sub_headers, host_hdr, depth),
                         src = clean_src_or_err,
@@ -122,7 +140,7 @@ local function collect_includes(html, plan, cfg, host_hdr, depth)
         end
     end
 
-    return include_reqs, include_meta
+    return include_reqs, include_meta, coalesced
 end
 
 function M.process(html, depth, cfg, metrics, host_hdr)
@@ -144,16 +162,17 @@ function M.process(html, depth, cfg, metrics, host_hdr)
         return html
     end
 
-    local include_reqs, include_meta = collect_includes(html, plan, cfg, host_hdr, depth)
+    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth)
 
-    -- Dispatch: exactly one fetchable include uses a single capture;
-    -- multiple includes run concurrently via capture_multi.
+    -- Dispatch: exactly one unique fetch uses a single capture;
+    -- multiple unique includes run concurrently via capture_multi.
+    -- (Duplicate includes were coalesced in collect_includes.)
     local resps = {}
     if #include_reqs == 1 then
-        dbg(cfg, "esi dispatch mode=single count=1 depth=", depth, " src=", include_reqs[1].src)
+        dbg(cfg, "esi dispatch mode=single count=1 coalesced=", coalesced, " depth=", depth, " src=", include_reqs[1].src)
         resps = { ngx.location.capture("/_nolsc_esi_subrequest", include_reqs[1].opts) }
     elseif #include_reqs > 1 then
-        dbg(cfg, "esi dispatch mode=multi count=", #include_reqs, " depth=", depth)
+        dbg(cfg, "esi dispatch mode=multi count=", #include_reqs, " coalesced=", coalesced, " depth=", depth)
         local patched = {}
         for i, item in ipairs(include_reqs) do
             patched[i] = { "/_nolsc_esi_subrequest", item.opts }
@@ -227,10 +246,12 @@ function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
         return #html
     end
 
-    local include_reqs, include_meta = collect_includes(html, plan, cfg, host_hdr, depth)
+    local include_reqs, include_meta, coalesced = collect_includes(html, plan, cfg, host_hdr, depth)
     local vhost = host_hdr or "default"
 
     local threads = {}
+    local results = {}
+    local done = {}
     local threaded = 0
     if ngx.thread and ngx.thread.spawn then
         for i, item in ipairs(include_reqs) do
@@ -242,7 +263,7 @@ function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
             if th then threaded = threaded + 1 end
         end
     end
-    dbg(cfg, "esi stream start depth=", depth, " includes=", #include_reqs, " threaded=", threaded)
+    dbg(cfg, "esi stream start depth=", depth, " includes=", #include_reqs, " coalesced=", coalesced, " threaded=", threaded)
 
     local bytes = 0
     local function out(s)
@@ -267,13 +288,19 @@ function M.process_stream(html, depth, cfg, metrics, host_hdr, emit)
             elseif meta and meta.blocked then
                 if metrics then metrics.inc_esi(vhost, "error") end
             elseif meta and meta.req_idx then
-                local r
-                local th = threads[meta.req_idx]
-                if th then
-                    local ok, res = ngx.thread.wait(th)
-                    if ok then r = res end
-                else
-                    r = ngx.location.capture("/_nolsc_esi_subrequest", include_reqs[meta.req_idx].opts)
+                -- Coalesced duplicates share one fetch: wait/capture once,
+                -- then reuse the memoized response for every occurrence.
+                local r = results[meta.req_idx]
+                if not done[meta.req_idx] then
+                    local th = threads[meta.req_idx]
+                    if th then
+                        local ok, res = ngx.thread.wait(th)
+                        if ok then r = res end
+                    else
+                        r = ngx.location.capture("/_nolsc_esi_subrequest", include_reqs[meta.req_idx].opts)
+                    end
+                    results[meta.req_idx] = r
+                    done[meta.req_idx] = true
                 end
                 if r and r.status >= 200 and r.status < 400 then
                     out(r.body or "")
