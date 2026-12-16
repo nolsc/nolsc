@@ -35,25 +35,38 @@ local function split_path_args(src)
     return path, args
 end
 
-function M.process(html, depth, cfg, metrics, host_hdr)
-    if not html or html == "" then
-        return ""
+local function dbg(cfg, ...)
+    if cfg and cfg.cache and cfg.cache.debug_logs then
+        ngx.log(ngx.INFO, "nolsc [cache] ", ...)
     end
-    local max_depth = (cfg.esi and cfg.esi.max_depth) or 3
-    if depth >= max_depth then
-        return html
-    end
+end
 
-    local plan, err = esi_ffi.parse(html, cfg.lib_dir)
-    if not plan then
-        ngx.log(ngx.ERR, "nolsc esi parse failed: ", tostring(err))
-        return html
-    end
+-- Build ngx.location.capture options for one ESI subrequest. The target
+-- URI/args/host and per-fragment cache overrides travel as vars (the
+-- capture options' `vars`), which the subrequest location reads via
+-- $nolsc_esi_*; capture_multi/capture both clone parent headers.
+local function build_subrequest_opts(path, args, sub_headers, host_hdr, depth)
+    return {
+        method = ngx.HTTP_GET,
+        args = args,
+        always_forward_body = false,
+        copy_all_vars = false,
+        vars = {
+            nolsc_esi_target_uri = path,
+            nolsc_esi_target_args = args or "",
+            nolsc_esi_depth = tostring(depth + 1),
+            nolsc_esi_host = host_hdr or "",
+            nolsc_esi_cc = sub_headers["X-NoLSC-ESI-Cache-Control"] or "",
+            nolsc_esi_tag = sub_headers["X-NoLSC-ESI-Cache-Tag"] or "",
+            nolsc_esi_ttl = sub_headers["X-NoLSC-ESI-TTL"] or "",
+        },
+    }
+end
 
-    if not plan.has_esi then
-        return html
-    end
-
+-- Walk the plan once, classifying each include as inline-satisfied,
+-- blocked (SSRF guard), or fetchable. Fetchable includes become
+-- include_reqs entries ({opts, src}) indexed via include_meta[idx].req_idx.
+local function collect_includes(html, plan, cfg, host_hdr, depth)
     local inline_blocks = {}
     local include_reqs = {}
     local include_meta = {}
@@ -90,19 +103,8 @@ function M.process(html, depth, cfg, metrics, host_hdr)
                     end
                     local req_idx = #include_reqs + 1
                     include_reqs[req_idx] = {
-                        "/_nolsc_esi_subrequest",
-                        {
-                            method = ngx.HTTP_GET,
-                            args = args,
-                            always_forward_body = false,
-                            copy_all_vars = false,
-                            ctx = {
-                                nolsc_esi_uri = path,
-                                nolsc_esi_args = args,
-                                nolsc_esi_headers = sub_headers,
-                                nolsc_esi_host = host_hdr,
-                            },
-                        },
+                        opts = build_subrequest_opts(path, args, sub_headers, host_hdr, depth),
+                        src = clean_src_or_err,
                     }
                     include_meta[idx] = {
                         req_idx = req_idx,
@@ -120,35 +122,41 @@ function M.process(html, depth, cfg, metrics, host_hdr)
         end
     end
 
+    return include_reqs, include_meta
+end
+
+function M.process(html, depth, cfg, metrics, host_hdr)
+    if not html or html == "" then
+        return ""
+    end
+    local max_depth = (cfg.esi and cfg.esi.max_depth) or 3
+    if depth >= max_depth then
+        return html
+    end
+
+    local plan, err = esi_ffi.parse(html, cfg.lib_dir)
+    if not plan then
+        ngx.log(ngx.ERR, "nolsc esi parse failed: ", tostring(err))
+        return html
+    end
+
+    if not plan.has_esi then
+        return html
+    end
+
+    local include_reqs, include_meta = collect_includes(html, plan, cfg, host_hdr, depth)
+
+    -- Dispatch: exactly one fetchable include uses a single capture;
+    -- multiple includes run concurrently via capture_multi.
     local resps = {}
-    if #include_reqs > 0 then
-        -- Pass URI via internal header/var since capture_multi forwards request headers
+    if #include_reqs == 1 then
+        dbg(cfg, "esi dispatch mode=single count=1 depth=", depth, " src=", include_reqs[1].src)
+        resps = { ngx.location.capture("/_nolsc_esi_subrequest", include_reqs[1].opts) }
+    elseif #include_reqs > 1 then
+        dbg(cfg, "esi dispatch mode=multi count=", #include_reqs, " depth=", depth)
         local patched = {}
         for i, item in ipairs(include_reqs) do
-            local opts = item[2]
-            local h = opts.ctx.nolsc_esi_headers
-            local uri_full = opts.ctx.nolsc_esi_uri .. (opts.ctx.nolsc_esi_args and ("?" .. opts.ctx.nolsc_esi_args) or "")
-            -- Encode target URI cleanly in query arg `_nolsc_sub_uri`? Better: use `uri` directly on `/_nolsc_esi_subrequest`
-            -- Wait: internal location `/_nolsc_esi_subrequest` reads `ngx.var.http_x_nolsc_esi_uri` or request arg!
-            -- Since ngx.location.capture_multi clones parent request headers unless overridden, we use ngx.req.set_header or args!
-            -- Actually ngx.location.capture_multi supports `args = ...`! Passing `_nolsc_target`? Even cleaner:
-            -- Nginx variables or args on `/_nolsc_esi_subrequest`! Let's pass `ctx` + `vars`! OpenResty supports `vars` in capture options!
-            patched[i] = {
-                "/_nolsc_esi_subrequest",
-                {
-                    method = ngx.HTTP_GET,
-                    args = opts.args,
-                    vars = {
-                        nolsc_esi_target_uri = opts.ctx.nolsc_esi_uri,
-                        nolsc_esi_target_args = opts.ctx.nolsc_esi_args or "",
-                        nolsc_esi_depth = tostring(depth + 1),
-                        nolsc_esi_host = opts.ctx.nolsc_esi_host or "",
-                        nolsc_esi_cc = h["X-NoLSC-ESI-Cache-Control"] or "",
-                        nolsc_esi_tag = h["X-NoLSC-ESI-Cache-Tag"] or "",
-                        nolsc_esi_ttl = h["X-NoLSC-ESI-TTL"] or "",
-                    },
-                },
-            }
+            patched[i] = { "/_nolsc_esi_subrequest", item.opts }
         end
         resps = { ngx.location.capture_multi(patched) }
     end
