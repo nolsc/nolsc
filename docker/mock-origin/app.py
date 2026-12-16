@@ -118,6 +118,16 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        # 4b) Private no-vary (stored under empty vary tuple; must HIT)
+        if path == "/novary-private":
+            n = inc("novary-private")
+            user = cookies.get("PHPSESSID") or "anon"
+            self._send(200, f"NoVaryPrivate user={user} render=#{n} " + ("N" * 300), {
+                "X-LiteSpeed-Cache-Control": "private,no-vary,max-age=120",
+                "X-LiteSpeed-Tag": "novary-priv",
+            })
+            return
+
         # 5) Dynamic Vary (X-LiteSpeed-Vary: cookie=currency + Mobile + WebP)
         if path == "/vary":
             n = inc("vary")

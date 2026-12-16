@@ -182,26 +182,43 @@ def test_02_single_origin_compression_and_variants():
 def test_03_private_cache_isolation():
     print("-> [3/12] Private cache HMAC nolsc_priv + CMS session isolation...")
     reset_all()
-    st, h1, sc1, b1 = req(PROXY_PORT, "/private", headers={"Cookie": "PHPSESSID=alice", "X-Test-User": "alice"})
+    # Unique per-run session ids: private scopes are deterministic now,
+    # and reset_all's purge-all only invalidates the public scope, so
+    # leftovers from a previous run within TTL would otherwise HIT.
+    uniq = str(int(time.time() * 1000))[-8:]
+    alice, bob, charlie = f"alice{uniq}", f"bob{uniq}", f"charlie{uniq}"
+    st, h1, sc1, b1 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID={alice}", "X-Test-User": "alice"})
     assert st == 200 and h1["x-nolsc-cache"] == "miss"
     assert any("nolsc_priv=" in c for c in sc1)
     priv_cookie_a = next(c.split(";", 1)[0] for c in sc1 if c.startswith("nolsc_priv="))
 
-    st, h2, _sc, b2 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID=alice; {priv_cookie_a}"})
+    st, h2, _sc, b2 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID={alice}; {priv_cookie_a}"})
     assert st == 200 and h2["x-nolsc-cache"] == "hit"
     assert h2["x-litespeed-cache"] == "hit,private"
     assert b2 == b1
 
     # Different user (Bob) must miss and get Bob's private copy
-    st, h3, sc3, b3 = req(PROXY_PORT, "/private", headers={"Cookie": "PHPSESSID=bob", "X-Test-User": "bob"})
+    st, h3, sc3, b3 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID={bob}", "X-Test-User": "bob"})
     assert st == 200 and h3["x-nolsc-cache"] == "miss"
     assert "user=bob" in b3.decode()
     assert "user=alice" in b2.decode()
 
     # Even with same nolsc_priv cookie, changing PHPSESSID rotates private namespace!
-    st, h4, _sc, b4 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID=charlie; {priv_cookie_a}", "X-Test-User": "charlie"})
+    st, h4, _sc, b4 = req(PROXY_PORT, "/private", headers={"Cookie": f"PHPSESSID={charlie}; {priv_cookie_a}", "X-Test-User": "charlie"})
     assert st == 200 and h4["x-nolsc-cache"] == "miss"
     assert "user=charlie" in b4.decode()
+
+    # no-vary private must HIT on repeat (stored under the empty vary
+    # tuple), even when UA/Accept change between requests.
+    nv_user = f"nv{uniq}"
+    st, hn1, _sc, bn1 = req(PROXY_PORT, "/novary-private",
+                            headers={"Cookie": f"PHPSESSID={nv_user}", "User-Agent": "DesktopBrowser",
+                                     "Accept": "text/html"})
+    assert st == 200 and hn1["x-nolsc-cache"] == "miss" and "render=#1" in bn1.decode()
+    st, hn2, _sc, bn2 = req(PROXY_PORT, "/novary-private",
+                            headers={"Cookie": f"PHPSESSID={nv_user}", "User-Agent": "MobileBrowser",
+                                     "Accept": "image/webp"})
+    assert st == 200 and hn2["x-nolsc-cache"] == "hit" and bn2 == bn1
 
 
 def test_04_protocol_precedence_and_std_http():
@@ -399,35 +416,39 @@ def test_09_parallel_esi():
 
     # (e) private,esi=on outer under a bypass cookie: per-user private
     # storage + assembly, then a private HIT for the same user.
+    # (Unique per-run users: deterministic private scopes survive
+    # reset_all's public-only purge across runs within TTL.)
+    uniq_e = str(int(time.time() * 1000))[-8:]
+    ua_e, ub_e = f"userA{uniq_e}", f"userB{uniq_e}"
     st, hp1, _sc, bp1 = req(PROXY_PORT, "/esi-page-private",
-                            headers={"Cookie": "PHPSESSID=userA; wordpress_logged_in_x=1"})
+                            headers={"Cookie": f"PHPSESSID={ua_e}; wordpress_logged_in_x=1"})
     txtp1 = bp1.decode()
-    assert "OuterPriv #1" in txtp1 and "PRIV_FRAG_user=userA#" in txtp1 and "<esi:" not in txtp1
-    fragpa = txtp1.split("PRIV_FRAG_user=userA#")[1].split("<")[0]
+    assert "OuterPriv #1" in txtp1 and f"PRIV_FRAG_user={ua_e}#" in txtp1 and "<esi:" not in txtp1
+    fragpa = txtp1.split(f"PRIV_FRAG_user={ua_e}#")[1].split("<")[0]
     st, hp2, _sc, bp2 = req(PROXY_PORT, "/esi-page-private",
-                            headers={"Cookie": "PHPSESSID=userB; wordpress_logged_in_x=1"})
+                            headers={"Cookie": f"PHPSESSID={ub_e}; wordpress_logged_in_x=1"})
     txtp2 = bp2.decode()
     assert "OuterPriv #2" in txtp2 and "<esi:" not in txtp2
-    assert txtp2.split("PRIV_FRAG_user=userB#")[1].split("<")[0] == str(int(fragpa) + 1)
+    assert txtp2.split(f"PRIV_FRAG_user={ub_e}#")[1].split("<")[0] == str(int(fragpa) + 1)
     # Private scope folds every CMS cookie present (key.lua), so the
     # wp-cookie scope differs from the PHPSESSID-only scope: first
     # PHPSESSID-only fetch misses (#3), the repeat with the identical
     # cookie set HITs the private outer + fragment.
     st, hp3, scp3, bp3 = req(PROXY_PORT, "/esi-page-private",
-                             headers={"Cookie": "PHPSESSID=userA"})
+                             headers={"Cookie": f"PHPSESSID={ua_e}"})
     txtp3 = bp3.decode()
-    assert "OuterPriv #3" in txtp3 and "PRIV_FRAG_user=userA#" in txtp3 and "<esi:" not in txtp3
-    fragpa2 = txtp3.split("PRIV_FRAG_user=userA#")[1].split("<")[0]
-    # Round-trip the issued nolsc_priv cookie (as in test_03) so the
-    # private scope is stable; the fragment then re-fetches once under
-    # the now-stable scope (its stored copy used an ephemeral scope).
+    assert "OuterPriv #3" in txtp3 and f"PRIV_FRAG_user={ua_e}#" in txtp3 and "<esi:" not in txtp3
+    fragpa2 = txtp3.split(f"PRIV_FRAG_user={ua_e}#")[1].split("<")[0]
+    # Round-trip the issued nolsc_priv cookie (as in test_03): it signs
+    # the same deterministic id, so the scope (and fragment entry) is
+    # identical with or without the cookie -- fragment HITs as-is.
     priv_cookie_p = next((c.split(";", 1)[0] for c in scp3 if c.startswith("nolsc_priv=")), None)
     assert priv_cookie_p, "private esi=on response must issue nolsc_priv cookie"
     st, hp4, _sc, bp4 = req(PROXY_PORT, "/esi-page-private",
-                            headers={"Cookie": f"PHPSESSID=userA; {priv_cookie_p}"})
+                            headers={"Cookie": f"PHPSESSID={ua_e}; {priv_cookie_p}"})
     txtp4 = bp4.decode()
     assert hp4["x-nolsc-cache"] == "hit" and "OuterPriv #3" in txtp4
-    assert txtp4.split("PRIV_FRAG_user=userA#")[1].split("<")[0] == str(int(fragpa2) + 1)
+    assert txtp4.split(f"PRIV_FRAG_user={ua_e}#")[1].split("<")[0] == fragpa2
     assert "<esi:" not in txtp4
 
     # (f) Stale ESI fragment must background-revalidate (SWR from inside
@@ -491,6 +512,24 @@ def test_09_parallel_esi():
     assert "DupOuterOuter #1" in txtd3 and "<esi:" not in txtd3
     assert txtd3.count("DUP_FRAG#3") == 3, txtd3[:200]
     assert origin_stats().get("esi-frag-dup") == 3
+
+    # (i) Private ESI fragments must HIT on re-assembly even when the
+    # client never sends/round-trips nolsc_priv (fragments are
+    # subrequests; no cookie is ever issued for them). The private
+    # scope must be a deterministic function of the CMS cookies.
+    reset_all()
+    uniq = str(int(time.time() * 1000))[-8:]
+    ua, ub = f"userA{uniq}", f"userB{uniq}"
+    st, hq1, _sc, bq1 = req(PROXY_PORT, "/esi-page", headers={"Cookie": f"PHPSESSID={ua}"})
+    txtq1 = bq1.decode()
+    assert f"PRIV_FRAG_user={ua}#1" in txtq1 and "<esi:" not in txtq1
+    st, hq2, _sc, bq2 = req(PROXY_PORT, "/esi-page", headers={"Cookie": f"PHPSESSID={ua}"})
+    txtq2 = bq2.decode()
+    assert hq2["x-nolsc-cache"] == "hit" and f"PRIV_FRAG_user={ua}#1" in txtq2, txtq2[:200]
+    assert origin_stats().get("esi-priv") == 1, origin_stats()
+    # Different user still misses and gets their own private fragment.
+    st, hq3, _sc, bq3 = req(PROXY_PORT, "/esi-page", headers={"Cookie": f"PHPSESSID={ub}"})
+    assert f"PRIV_FRAG_user={ub}#2" in bq3.decode()
 
 
 def test_10_php_fastcgi():

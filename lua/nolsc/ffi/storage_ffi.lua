@@ -210,6 +210,7 @@ function M.set_vary(conn, base_key, spec)
         headers = ensure_array(spec.headers or {}),
         cookies = ensure_array(spec.cookies or {}),
         values = ensure_array(spec.values or {}),
+        no_vary = spec.no_vary == true,
         updated_at = spec.updated_at or 0,
     }
     local spec_json = cjson.encode(s)

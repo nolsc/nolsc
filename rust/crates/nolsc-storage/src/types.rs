@@ -85,6 +85,8 @@ pub struct VarySpec {
     pub cookies: Vec<String>,
     #[serde(default)]
     pub values: Vec<String>,
+    #[serde(default)]
+    pub no_vary: bool,
     pub updated_at: u64,
 }
 

@@ -37,12 +37,23 @@ function M.resolve_private_session(cookies_map, cfg)
     local priv_id = M.verify_priv_cookie(raw_priv, cfg.hmac_secret)
     local newly_issued = nil
 
+    local cms_parts = str.glob_match_cookie_keys(cookies_map, cache_cfg.cms_session_cookies or {})
+
     if not priv_id then
-        priv_id = generate_random_hex(16)
+        -- No nolsc_priv cookie: derive the id deterministically from the
+        -- CMS session cookies when present. Private ESI fragments are
+        -- subrequests and never get a nolsc_priv issued to the client,
+        -- so a random id here would re-scope every assembly and stored
+        -- private fragments could never be looked up again. Clients with
+        -- no session material at all keep the random + issue-cookie flow.
+        if #cms_parts > 0 then
+            priv_id = str.sha256_hex("nolsc-cms:" .. table.concat(cms_parts, ";")):sub(1, 32)
+        else
+            priv_id = generate_random_hex(16)
+        end
         newly_issued = M.sign_priv_id(priv_id, cfg.hmac_secret)
     end
 
-    local cms_parts = str.glob_match_cookie_keys(cookies_map, cache_cfg.cms_session_cookies or {})
     local combined = priv_id .. "|" .. table.concat(cms_parts, ";")
     local effective_sid = str.sha256_hex(combined):sub(1, 32)
 
@@ -88,6 +99,11 @@ function M.build_request_parts(req, cfg)
 end
 
 function M.compute_vary_tuple(req, cookies_map, vary_spec, cfg)
+    -- Origin-declared no-vary (persisted in the vary spec): the entry is
+    -- keyed with an empty tuple at store time, so lookup must match.
+    if vary_spec and vary_spec.no_vary then
+        return ""
+    end
     local cache_cfg = cfg.cache or {}
     local headers = req.headers or {}
     local parts = {}

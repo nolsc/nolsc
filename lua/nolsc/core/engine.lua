@@ -487,16 +487,23 @@ local function process_origin_response(storage, res, req, parts, cookies_map, pr
             end
         end
 
-        -- Update dynamic vary map if origin declared Vary or X-LiteSpeed-Vary
+        -- Update dynamic vary map if origin declared Vary or X-LiteSpeed-Vary.
+        -- no-vary must be persisted too (even with empty spec lists):
+        -- the entry is stored under an empty vary tuple, and lookup can
+        -- only reproduce that key if get_vary returns the no_vary flag.
         local vary_spec = eval.vary
-        if vary_spec and ((#vary_spec.headers > 0) or (#vary_spec.cookies > 0) or (#vary_spec.values > 0)) then
+        if eval.no_vary then
+            vary_spec.no_vary = true
+            vary_spec.updated_at = now_ts
+            storage:set_vary(parts.base_key, vary_spec)
+        elseif vary_spec and ((#vary_spec.headers > 0) or (#vary_spec.cookies > 0) or (#vary_spec.values > 0)) then
             vary_spec.updated_at = now_ts
             storage:set_vary(parts.base_key, vary_spec)
         else
             vary_spec = storage:get_vary(parts.base_key)
         end
 
-        local vtuple = eval.no_vary and "" or key_mod.compute_vary_tuple(req, cookies_map, vary_spec, cfg)
+        local vtuple = key_mod.compute_vary_tuple(req, cookies_map, vary_spec, cfg)
         stored_key = key_mod.build_cache_key(parts.base_key, scope_str, vtuple)
 
         local canonical_body, canonical_enc = compression.encode_canonical(plain_body, parsed.content_type, cfg)

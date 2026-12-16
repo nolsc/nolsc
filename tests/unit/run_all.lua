@@ -159,6 +159,14 @@ do
     }, 1000)
     assert_eq(p3.purge2_header, "public,tag=post-1")
     assert_eq(p3.purge_header, nil)
+
+    -- no-vary is carried on the vary spec itself so it can persist:
+    -- entries stored under the empty tuple must be findable at lookup.
+    local p4 = parser.parse_response({
+        ["X-LiteSpeed-Cache-Control"] = "private,no-vary,max-age=1800",
+    }, 1000)
+    assert_true(p4.no_vary == true)
+    assert_true(p4.vary.no_vary == true)
 end
 
 progress("Testing X-LiteSpeed-Purge multi-command parser")
@@ -216,6 +224,41 @@ do
     local signed = key_mod.sign_priv_id("abcd1234", cfg.hmac_secret)
     assert_eq(key_mod.verify_priv_cookie(signed, cfg.hmac_secret), "abcd1234")
     assert_eq(key_mod.verify_priv_cookie("abcd1234.deadbeef", cfg.hmac_secret), nil)
+
+    -- Private scope stability: with CMS session cookies but no
+    -- nolsc_priv (the ESI-fragment situation), the scope must be a
+    -- deterministic function of the cookies, or stored private
+    -- fragments could never be looked up again. No session material
+    -- at all keeps random ids (cookie issuance flow).
+    local s_alice1 = key_mod.resolve_private_session({ PHPSESSID = "alice" }, cfg)
+    local s_alice2 = key_mod.resolve_private_session({ PHPSESSID = "alice" }, cfg)
+    assert_eq(s_alice1.scope, s_alice2.scope)
+    assert_true(s_alice1.issue_cookie_name ~= nil, "deterministic scope still issues cookie")
+    local s_bob = key_mod.resolve_private_session({ PHPSESSID = "bob" }, cfg)
+    assert_true(s_bob.scope ~= s_alice1.scope, "different CMS session -> different scope")
+    -- Round-tripped cookie value must reproduce the same scope.
+    local s_alice_cookie = key_mod.resolve_private_session(
+        { PHPSESSID = "alice", nolsc_priv = s_alice1.issue_cookie_value }, cfg)
+    assert_eq(s_alice_cookie.scope, s_alice1.scope)
+    assert_true(s_alice_cookie.issue_cookie_name == nil, "valid cookie -> not re-issued")
+    -- Changing the CMS session rotates even with a valid cookie.
+    local s_charlie = key_mod.resolve_private_session(
+        { PHPSESSID = "charlie", nolsc_priv = s_alice1.issue_cookie_value }, cfg)
+    assert_true(s_charlie.scope ~= s_alice1.scope, "CMS change rotates scope")
+    -- (No-session-material random generation is not unit-tested here:
+    -- it reads ngx.var, unavailable in the standalone resty context.)
+
+    -- no-vary spec: tuple is empty regardless of UA/Accept/lsc-vary
+    -- cookie, matching the key used when the entry was stored.
+    local fake_req = {
+        headers = { ["user-agent"] = "Mozilla Mobile", accept = "image/webp" },
+        uri = "/", args = "",
+    }
+    local fake_cookies = { _lscache_vary = "abc123" }
+    local empty_spec = { headers = {}, cookies = {}, values = {}, no_vary = true }
+    assert_eq(key_mod.compute_vary_tuple(fake_req, fake_cookies, empty_spec, cfg), "")
+    local normal_spec = { headers = {}, cookies = {}, values = {}, no_vary = false }
+    assert_true(key_mod.compute_vary_tuple(fake_req, fake_cookies, normal_spec, cfg) ~= "")
 
     -- headers_to_pairs skip_set_cookie: public storage must drop Set-Cookie
     -- (any casing, single or array values); default keeps everything.
@@ -299,6 +342,14 @@ do
         }), "set_vary")
         local vary = adapter:get_vary("bk1")
         chk(vary ~= nil and vary.headers[1] == "accept-language" and vary.cookies[1] == "currency", "get_vary roundtrip")
+        chk(vary.no_vary ~= true, "get_vary no_vary defaults false")
+        -- no_vary flag must survive persistence (both adapters, Rust serde).
+        chk(adapter:set_vary("bk-novary", {
+            headers = cjson_empty_array(), cookies = cjson_empty_array(),
+            values = cjson_empty_array(), no_vary = true, updated_at = 1000,
+        }), "set_vary no_vary")
+        local vary_nv = adapter:get_vary("bk-novary")
+        chk(vary_nv ~= nil and vary_nv.no_vary == true, "get_vary no_vary roundtrip")
         chk(adapter:get_vary("bk-missing") == nil, "get_vary missing is nil")
 
         -- TTL/SWR validity windows (created 1000, ttl 10, swr 5)

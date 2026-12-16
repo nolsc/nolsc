@@ -199,6 +199,7 @@ function M.parse_response(raw_headers, now_ts)
     end
 
     local vary = M.parse_vary(h)
+    vary.no_vary = no_vary
     if vary.uncacheable_vary_star then
         scope = "no-cache"
         ttl = 0
