@@ -243,6 +243,28 @@ def test_04_protocol_precedence_and_std_http():
     st, hs4, _sc, _bs4 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
     assert hs4["x-nolsc-cache"] == "miss"
 
+    # Effective scheme from X-Forwarded-Proto (TLS terminator in front):
+    # https-forwarded requests key separately from plain http ones.
+    fp = {"X-Forwarded-Proto": "https"}
+    st, hf1, _sc, bf1 = req(PROXY_PORT, "/public", headers=fp)
+    assert st == 200 and hf1["x-nolsc-cache"] == "miss" and "Public Page #1" in bf1.decode()
+    st, hf2, _sc, bf2 = req(PROXY_PORT, "/public", headers=fp)
+    assert hf2["x-nolsc-cache"] == "hit" and bf2 == bf1
+    st, hf3, _sc, bf3 = req(PROXY_PORT, "/public")
+    assert hf3["x-nolsc-cache"] == "miss" and "Public Page #2" in bf3.decode()
+
+    # Forwarded client-IP headers reach the origin (effective X-Real-IP
+    # via map) and drive IP allowlists (admin gate sees XFF client).
+    st, _he, _sc, be = req(PROXY_PORT, "/echo-ip", headers={
+        "X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.7"})
+    de = json.loads(be.decode())
+    assert de["x_real_ip"] == "203.0.113.7", de
+    assert de["x_forwarded_for"] and de["x_forwarded_for"].startswith("203.0.113.7"), de
+    st, _ha, _sc, ba = req(ADMIN_PORT, "/_nolsc/api/v1/stats", headers={
+        "Authorization": f"Bearer {ADMIN_TOKEN}", "X-Forwarded-For": "203.0.113.9"})
+    assert st == 401 and b"ip not allowed" in ba, \
+        f"admin gate must evaluate effective (forwarded) client IP, got {st} {ba[:80]}"
+
 
 def test_05_dynamic_vary():
     print("-> [5/12] Dynamic Vary (X-LiteSpeed-Vary: cookie=currency, Mobile UA, WebP)...")
@@ -588,6 +610,15 @@ def test_10_php_fastcgi():
     st, hnc2, _sc, bnc2 = req(FCGI_PORT, "/esi-page-nocache")
     assert "PHP OuterNC #" in bnc2.decode() and "<esi:" not in bnc2.decode()
     assert bnc1.decode().split("PHP OuterNC #")[1] != bnc2.decode().split("PHP OuterNC #")[1]
+
+    # FastCGI echo: effective forwarded IP/proto params reach PHP.
+    st, _hep, _sc, bep = req(FCGI_PORT, "/echo-ip", headers={
+        "X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.7",
+        "X-Forwarded-Proto": "https"})
+    dep = json.loads(bep.decode())
+    assert dep["x_real_ip"] == "203.0.113.7", dep
+    assert dep["x_forwarded_for"] == "203.0.113.7", dep
+    assert dep["x_forwarded_proto"] == "https", dep
 
 
 def test_11_crawler_metrics_and_cli():

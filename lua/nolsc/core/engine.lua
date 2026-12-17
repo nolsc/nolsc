@@ -49,31 +49,6 @@ local STRIP_HOP_BY_HOP = {
     ["content-encoding"] = true,
 }
 
-local function ip_allowed(remote_addr, allow_list)
-    if not remote_addr or not allow_list then return false end
-    for _, entry in ipairs(allow_list) do
-        if entry == remote_addr then
-            return true
-        end
-        local prefix = entry:match("^(%d+%.%d+%.)")
-        if prefix and entry:find("/16", 1, true) and remote_addr:sub(1, #prefix) == prefix then
-            return true
-        end
-        local p8 = entry:match("^(%d+%.)")
-        if p8 and entry:find("/8", 1, true) and remote_addr:sub(1, #p8) == p8 then
-            return true
-        end
-        if entry == "172.16.0.0/12" then
-            local a, b = remote_addr:match("^(%d+)%.(%d+)%.")
-            a, b = tonumber(a), tonumber(b)
-            if a == 172 and b and b >= 16 and b <= 31 then
-                return true
-            end
-        end
-    end
-    return false
-end
-
 local function is_authorized_purge(req, cfg)
     local auth = req.headers["authorization"]
     local tok = req.headers["x-nolsc-admin-token"]
@@ -85,7 +60,7 @@ local function is_authorized_purge(req, cfg)
     if tok and str.const_time_eq(tok, cfg.admin_token) then
         return true
     end
-    return ip_allowed(ngx.var.remote_addr, cfg.purge_allow_ips)
+    return str.ip_in_list(req.remote_addr, cfg.purge_allow_ips)
 end
 
 local function build_req_context(is_esi)
@@ -95,6 +70,27 @@ local function build_req_context(is_esi)
     local uri = ngx.var.uri or "/"
     local args = ngx.var.args or ""
     local esi_depth = 0
+
+    -- Effective client IP / forwarded host behind a reverse proxy.
+    -- Forwarded data is trusted when the immediate peer is trusted:
+    -- peer matches cache.trusted_proxies when that list is non-empty,
+    -- otherwise cache.trust_forwarded_headers (default true) decides.
+    local peer_addr = ngx.var.remote_addr
+    local global_cache = (config_mod.get() or {}).cache or {}
+    local trusted_proxies = global_cache.trusted_proxies
+    local has_trusted_list = trusted_proxies and #trusted_proxies > 0
+    local function is_trusted_ip(ip)
+        if has_trusted_list then
+            return str.ip_in_list(ip, trusted_proxies)
+        end
+        return global_cache.trust_forwarded_headers ~= false
+    end
+    local remote_addr = peer_addr
+    if is_trusted_ip(peer_addr) then
+        remote_addr = str.detect_client_ip(headers, peer_addr, is_trusted_ip)
+        local fh = str.detect_forwarded_host(headers)
+        if fh then host = fh end
+    end
 
     if is_esi then
         local t_uri = ngx.var.nolsc_esi_target_uri
@@ -120,9 +116,22 @@ local function build_req_context(is_esi)
     -- Strip port from host if needed or keep full host? Keep lowercase host without default port.
     host = str.lower(host)
 
+    -- Effective scheme: behind a TLS-terminating proxy $scheme is the
+    -- inner http hop; trust X-Forwarded-* (unless explicitly disabled
+    -- via cache.trust_forwarded_headers=false for directly exposed vhosts,
+    -- or a non-empty trusted_proxies list excludes the peer).
+    local scheme = ngx.var.scheme or "http"
+    local vhost_cfg = config_mod.for_vhost(host)
+    local scheme_trusted = not (vhost_cfg.cache and vhost_cfg.cache.trust_forwarded_headers == false)
+        and (not has_trusted_list or str.ip_in_list(peer_addr, trusted_proxies))
+    if scheme_trusted then
+        scheme = str.detect_forwarded_scheme(headers) or scheme
+    end
+
     return {
         method = ngx.req.get_method(),
-        scheme = ngx.var.scheme or "http",
+        scheme = scheme,
+        remote_addr = remote_addr,
         host = host,
         uri = uri,
         args = args,
@@ -698,6 +707,7 @@ function M.handle(ctx, is_esi_subrequest)
     if not skip_lookup then
         ckey, entry, state, _vary = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now_ts)
         dbg(cfg, "lookup uri=", req_uri(req), " state=", state, " key=", ckey,
+            " client=", req.remote_addr or "-",
             " private=", tostring(priv_session ~= nil), " esi_sub=", tostring(is_esi_subrequest == true))
     end
 

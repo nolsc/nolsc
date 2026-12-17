@@ -15,21 +15,24 @@ local function send_json(status, payload)
     ngx.say(cjson.encode(payload))
 end
 
-local function ip_allowed(remote_addr, allow_list)
-    if not remote_addr or not allow_list then return false end
-    for _, entry in ipairs(allow_list) do
-        if entry == "*" or entry == remote_addr then return true end
-        local p16 = entry:match("^(%d+%.%d+%.)")
-        if p16 and entry:find("/16", 1, true) and remote_addr:sub(1, #p16) == p16 then return true end
-        local p8 = entry:match("^(%d+%.)")
-        if p8 and entry:find("/8", 1, true) and remote_addr:sub(1, #p8) == p8 then return true end
-        if entry == "172.16.0.0/12" then
-            local a, b = remote_addr:match("^(%d+)%.(%d+)%.")
-            a, b = tonumber(a), tonumber(b)
-            if a == 172 and b and b >= 16 and b <= 31 then return true end
+-- Effective client IP behind a reverse proxy (same trust rules as the
+-- engine: trusted_proxies list when set, else trust_forwarded_headers).
+local function effective_client_ip(cfg)
+    local peer = ngx.var.remote_addr
+    local cache_cfg = cfg.cache or {}
+    local trusted_proxies = cache_cfg.trusted_proxies
+    local has_trusted_list = trusted_proxies and #trusted_proxies > 0
+    local function is_trusted(ip)
+        if has_trusted_list then
+            return str.ip_in_list(ip, trusted_proxies)
         end
+        return cache_cfg.trust_forwarded_headers ~= false
     end
-    return false
+    if not is_trusted(peer) then return peer end
+    return str.detect_client_ip({
+        ["x-real-ip"] = ngx.var.http_x_real_ip,
+        ["x-forwarded-for"] = ngx.var.http_x_forwarded_for,
+    }, peer, is_trusted)
 end
 
 local function read_body_json()
@@ -52,7 +55,7 @@ local function read_body_json()
 end
 
 local function authenticate(cfg, raw_body)
-    if not ip_allowed(ngx.var.remote_addr, cfg.admin_allow_ips) then
+    if not str.ip_in_list(effective_client_ip(cfg), cfg.admin_allow_ips) then
         return false, "ip not allowed"
     end
     local auth = ngx.var.http_authorization

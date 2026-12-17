@@ -32,6 +32,8 @@ return {
         debug_headers = false,
         debug_logs = false,
         anon_private_shared = false,
+        trust_forwarded_headers = true,
+        trusted_proxies = {},
         vary_webp = true,
         vary_mobile = true,
         vary_lscache_cookie = "_lscache_vary",

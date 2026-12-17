@@ -14,6 +14,120 @@ function M.lower(s)
     return string.lower(s)
 end
 
+local function valid_ip(s)
+    if not s or s == "" then return nil end
+    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if a then
+        if tonumber(a) > 255 or tonumber(b) > 255 or tonumber(c) > 255 or tonumber(d) > 255 then
+            return nil
+        end
+        return s
+    end
+    if s:find(":", 1, true) and s:match("^[0-9a-fA-F:%.]+$") then
+        return s -- loose IPv6 acceptance (exact-match allowlists only)
+    end
+    return nil
+end
+
+local function ipv4_to_int(s)
+    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return nil end
+    return ((tonumber(a) * 256 + tonumber(b)) * 256 + tonumber(c)) * 256 + tonumber(d)
+end
+
+-- IP allowlist match: exact entries, "*" (all), and IPv4 CIDR entries
+-- of any prefix length (e.g. "10.0.0.0/8", "172.16.0.0/12").
+function M.ip_in_list(ip, list)
+    if not ip or not list then return false end
+    for _, entry in ipairs(list) do
+        if entry == "*" or entry == ip then return true end
+        local net, bits = tostring(entry):match("^([^/]+)/(%d+)$")
+        if net then
+            local lip, lnet = ipv4_to_int(ip), ipv4_to_int(net)
+            local n = tonumber(bits)
+            if lip and lnet and n >= 0 and n <= 32 then
+                local divisor = 2 ^ (32 - n)
+                if math.floor(lip / divisor) == math.floor(lnet / divisor) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Effective client IP from forwarding headers of a normalized header
+-- map, given the actual peer address and an is_trusted(ip) predicate
+-- for proxy hops. X-Real-IP (set by the immediate trusted proxy) wins;
+-- otherwise walk X-Forwarded-For right-to-left past trusted hops and
+-- return the first untrusted address (entries left of it may be spoofed).
+function M.detect_client_ip(headers, remote_addr, is_trusted)
+    if not headers then return remote_addr end
+    is_trusted = is_trusted or function() return true end
+    local xri = valid_ip(M.trim(headers["x-real-ip"] or ""))
+    if xri and is_trusted(remote_addr) then
+        return xri
+    end
+    local xff = headers["x-forwarded-for"]
+    if not xff or xff == "" then return remote_addr end
+    local chain = {}
+    for part in tostring(xff):gmatch("[^,]+") do
+        local ip = valid_ip(M.trim(part))
+        if ip then chain[#chain + 1] = ip end
+    end
+    if remote_addr then chain[#chain + 1] = remote_addr end
+    if #chain == 0 then return remote_addr end
+    for i = #chain, 1, -1 do
+        if not is_trusted(chain[i]) then
+            return chain[i]
+        end
+    end
+    return chain[1]
+end
+
+-- First X-Forwarded-Host entry, port/brackets stripped, or nil.
+function M.detect_forwarded_host(headers)
+    if not headers then return nil end
+    local v = headers["x-forwarded-host"]
+    if not v or v == "" then return nil end
+    local first = M.trim(tostring(v):match("^[^,]+") or "")
+    if first:sub(1, 1) == "[" then
+        local inside = first:match("^%[(.-)%]")
+        if inside and inside ~= "" then return inside end
+        return nil
+    end
+    local host = first:match("^([^:/]+)")
+    if not host or host == "" or not host:match("^[%w%.%-]+$") then
+        return nil
+    end
+    return host
+end
+
+-- Effective scheme from forwarding headers of a normalized (lowercase
+-- key) header map: X-Forwarded-Proto, then X-Forwarded-Scheme, then
+-- RFC 7239 Forwarded proto=. Returns "http"/"https" (first entry when
+-- list-valued) or nil when absent/unrecognized.
+function M.detect_forwarded_scheme(headers)
+    if not headers then return nil end
+    local function clean(v)
+        if not v or v == "" then return nil end
+        local first = M.trim(tostring(v):match("^[^,]+") or "")
+        local lv = M.lower(first)
+        if lv == "http" or lv == "https" then return lv end
+        return nil
+    end
+    local fp = clean(headers["x-forwarded-proto"])
+    if fp then return fp end
+    local fs = clean(headers["x-forwarded-scheme"])
+    if fs then return fs end
+    local fwd = headers["forwarded"]
+    if fwd then
+        local p = tostring(fwd):lower():match("proto=(%w+)")
+        if p == "http" or p == "https" then return p end
+    end
+    return nil
+end
+
 function M.split(s, sep, plain)
     local out = {}
     if not s or s == "" then return out end

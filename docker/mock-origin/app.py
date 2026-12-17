@@ -118,6 +118,15 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/echo-ip":
+            self._send(200, json.dumps({
+                "x_real_ip": self.headers.get("X-Real-IP"),
+                "x_forwarded_for": self.headers.get("X-Forwarded-For"),
+                "x_forwarded_proto": self.headers.get("X-Forwarded-Proto"),
+                "host": self.headers.get("Host"),
+            }), {"Content-Type": "application/json", "Cache-Control": "no-store"})
+            return
+
         # 4b) Private no-vary (stored under empty vary tuple; must HIT)
         if path == "/novary-private":
             n = inc("novary-private")

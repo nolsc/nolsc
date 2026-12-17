@@ -19,6 +19,18 @@ if ($method === 'POST' && $uri === '/purge') {
     exit;
 }
 
+if ($uri === '/echo-ip') {
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    echo json_encode([
+        'x_real_ip' => $_SERVER['HTTP_X_REAL_IP'] ?? null,
+        'x_forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
+        'x_forwarded_proto' => $_SERVER['HTTP_X_FORWARDED_PROTO'] ?? null,
+        'remote_addr' => $_SERVER['REMOTE_ADDR'] ?? null,
+    ]);
+    exit;
+}
+
 $count = 1;
 if (file_exists($counterFile)) {
     $count = ((int) file_get_contents($counterFile)) + 1;

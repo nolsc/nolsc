@@ -221,6 +221,55 @@ do
     local q = str.canonical_query("z=2&utm_source=x&fbclid=9&a=1", cfg.cache.strip_query_prefixes)
     assert_eq(q, "a=1&z=2")
 
+    -- Forwarded scheme detection (effective scheme behind terminators)
+    assert_eq(str.detect_forwarded_scheme({ ["x-forwarded-proto"] = "https" }), "https")
+    assert_eq(str.detect_forwarded_scheme({ ["x-forwarded-proto"] = "HTTPS, http" }), "https")
+    assert_eq(str.detect_forwarded_scheme({ ["x-forwarded-proto"] = " http " }), "http")
+    assert_eq(str.detect_forwarded_scheme({ ["x-forwarded-scheme"] = "https" }), "https")
+    assert_eq(str.detect_forwarded_scheme({ forwarded = "for=1.2.3.4;proto=https;host=x" }), "https")
+    assert_eq(str.detect_forwarded_scheme({ ["x-forwarded-proto"] = "gopher" }), nil)
+    assert_eq(str.detect_forwarded_scheme({}), nil)
+    assert_eq(str.detect_forwarded_scheme(nil), nil)
+    -- X-Forwarded-Proto takes precedence over the other spellings.
+    assert_eq(str.detect_forwarded_scheme({
+        ["x-forwarded-proto"] = "http", ["x-forwarded-scheme"] = "https" }), "http")
+
+    -- CIDR allowlist matching (exact, *, /8, /12 boundaries, /32)
+    assert_true(str.ip_in_list("203.0.113.9", { "*" }))
+    assert_true(str.ip_in_list("10.1.2.3", { "10.0.0.0/8" }))
+    assert_true(not str.ip_in_list("11.1.2.3", { "10.0.0.0/8" }))
+    assert_true(str.ip_in_list("172.31.255.1", { "172.16.0.0/12" }))
+    assert_true(not str.ip_in_list("172.32.0.1", { "172.16.0.0/12" }))
+    assert_true(str.ip_in_list("192.168.1.5", { "192.168.1.5/32" }))
+    assert_true(not str.ip_in_list("192.168.1.6", { "192.168.1.5/32" }))
+    assert_true(str.ip_in_list("203.0.113.9", { "203.0.113.9" }))
+    assert_true(not str.ip_in_list("203.0.113.9", { "203.0.113.10" }))
+    assert_true(not str.ip_in_list(nil, { "*" }))
+
+    -- Effective client IP: trust-all walks to the first XFF entry;
+    -- with a trusted-proxy list walks right-to-left past trusted hops
+    -- (spoofed entries left of the first untrusted hop are ignored).
+    local trust_all = function() return true end
+    local trust_none = function() return false end
+    assert_eq(str.detect_client_ip({}, "198.51.100.7", trust_all), "198.51.100.7")
+    assert_eq(str.detect_client_ip({ ["x-real-ip"] = "203.0.113.7" }, "10.0.0.2", trust_all), "203.0.113.7")
+    assert_eq(str.detect_client_ip({ ["x-forwarded-for"] = "203.0.113.7, 10.0.0.1" }, "10.0.0.2", trust_all), "203.0.113.7")
+    assert_eq(str.detect_client_ip({ ["x-forwarded-for"] = "203.0.113.7" }, "10.0.0.2", trust_none), "10.0.0.2")
+    local proxies = { "10.0.0.0/8" }
+    local is_proxy = function(ip) return str.ip_in_list(ip, proxies) end
+    assert_eq(str.detect_client_ip(
+        { ["x-forwarded-for"] = "1.2.3.4, 203.0.113.7, 10.0.0.1" }, "10.0.0.2", is_proxy), "203.0.113.7")
+    assert_eq(str.detect_client_ip(
+        { ["x-forwarded-for"] = "garbage, 203.0.113.7" }, "10.0.0.2", is_proxy), "203.0.113.7")
+    assert_eq(str.detect_client_ip(
+        { ["x-real-ip"] = "203.0.113.7" }, "198.51.100.9", is_proxy), "198.51.100.9")
+
+    -- Forwarded host: first entry, port/brackets stripped, validated.
+    assert_eq(str.detect_forwarded_host({ ["x-forwarded-host"] = "Example.COM:8443, other" }), "Example.COM")
+    assert_eq(str.detect_forwarded_host({ ["x-forwarded-host"] = "[2001:db8::1]:8443" }), "2001:db8::1")
+    assert_eq(str.detect_forwarded_host({ ["x-forwarded-host"] = "bad host!" }), nil)
+    assert_eq(str.detect_forwarded_host({}), nil)
+
     local signed = key_mod.sign_priv_id("abcd1234", cfg.hmac_secret)
     assert_eq(key_mod.verify_priv_cookie(signed, cfg.hmac_secret), "abcd1234")
     assert_eq(key_mod.verify_priv_cookie("abcd1234.deadbeef", cfg.hmac_secret), nil)
