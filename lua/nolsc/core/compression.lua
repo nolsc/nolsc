@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local compress_ffi = require("nolsc.ffi.compress_ffi")
 local str = require("nolsc.util.str")
 

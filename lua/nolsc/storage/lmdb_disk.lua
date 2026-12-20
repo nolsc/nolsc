@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local storage_ffi = require("nolsc.ffi.storage_ffi")
 
 local Adapter = {}

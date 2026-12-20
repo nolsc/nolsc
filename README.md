@@ -51,6 +51,12 @@ For piecemeal composition, include the body fragments inside your own locations 
 ./bin/nolsc-cli crawler start http://127.0.0.1:8080/sitemap.xml
 ```
 
+## License
+
+NoLSC is free software distributed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the full license text.
+
+When distributing binaries or container images, include the complete corresponding source, build files (`Dockerfile.*`, `Makefile`, `Cargo.lock`), and third-party notices. The Docker runtime images include `THIRD_PARTY_LICENSES.md` and `LICENSE` at `/usr/local/nolsc/`. After updating Rust dependencies, run `make licenses` to regenerate `THIRD_PARTY_LICENSES.md` and commit the result.
+
 ## Running Tests
 
 ```bash

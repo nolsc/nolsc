@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local resty_lock = require("resty.lock")
 local cjson = require("cjson.safe")
 local config_mod = require("nolsc.config")

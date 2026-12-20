@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 -- Central configuration for NoLSC OpenResty + Rust page cache
 local function env_or(name, fallback)
     local v = os.getenv(name)

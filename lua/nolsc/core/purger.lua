@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local purge_parser = require("nolsc.protocol.purge_parser")
 local metrics = require("nolsc.observability.metrics")
 

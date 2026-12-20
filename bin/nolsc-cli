@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 NOLSC_ADMIN_URL="${NOLSC_ADMIN_URL:-http://127.0.0.1:9080}"

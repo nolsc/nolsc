@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end integration test suite for NoLSC (HTTP Proxy :8080, FastCGI :8081, Admin :9080)."""
 import concurrent.futures
 import gzip

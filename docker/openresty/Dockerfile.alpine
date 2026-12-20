@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Optional Alpine (musl) multi-stage build
 FROM rust:1.100-alpine AS rust-builder
 
@@ -22,6 +23,7 @@ RUN apk add --no-cache libgcc bash curl python3 && \
     chmod 777 /var/cache/nolsc
 
 COPY --from=rust-builder /out/*.so /usr/local/nolsc/lib/
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/local/nolsc/
 COPY lua/ /usr/local/nolsc/lua/
 COPY conf/ /usr/local/nolsc/conf/
 COPY conf/nolsc/ /usr/local/openresty/nginx/conf/nolsc/

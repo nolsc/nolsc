@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Deterministic mock origin server for NoLSC E2E integration testing."""
 import gzip
 import hashlib

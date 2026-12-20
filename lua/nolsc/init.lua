@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local config_mod = require("nolsc.config")
 local storage_if = require("nolsc.storage.interface")
 local compress_ffi = require("nolsc.ffi.compress_ffi")

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Stage 1: Build modular Rust C-ABI shared libraries
 FROM rust:1.100-bookworm AS rust-builder
 
@@ -18,6 +19,7 @@ RUN mkdir -p /usr/local/nolsc/lib /usr/local/nolsc/lua /usr/local/nolsc/conf /us
     chmod 777 /var/cache/nolsc
 
 COPY --from=rust-builder /out/*.so /usr/local/nolsc/lib/
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/local/nolsc/
 COPY lua/ /usr/local/nolsc/lua/
 COPY conf/ /usr/local/nolsc/conf/
 COPY conf/nolsc/ /usr/local/openresty/nginx/conf/nolsc/

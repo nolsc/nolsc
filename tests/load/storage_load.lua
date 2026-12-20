@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 -- Storage backend load test (single resty worker, sequential mixed ops).
 --
 -- Usage (inside the nolsc image / compose stack):

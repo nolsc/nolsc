@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local cjson = require("cjson.safe")
 local resty_lock = require("resty.lock")
 local http_client = require("nolsc.util.http_client")

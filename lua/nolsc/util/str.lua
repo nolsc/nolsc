@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local bit = require("bit")
 local resty_sha256 = require("resty.sha256")
 local resty_str = require("resty.string")

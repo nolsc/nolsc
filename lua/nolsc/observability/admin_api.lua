@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local cjson = require("cjson.safe")
 local config_mod = require("nolsc.config")
 local str = require("nolsc.util.str")

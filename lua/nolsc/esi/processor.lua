@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 local esi_ffi = require("nolsc.ffi.esi_ffi")
 local str = require("nolsc.util.str")
 
