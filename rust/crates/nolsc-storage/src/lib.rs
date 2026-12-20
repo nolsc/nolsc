@@ -522,6 +522,40 @@ mod tests {
     }
 
     #[test]
+    fn test_sweep_rotates_batches() {
+        // Regression: sweep used to scan only the first max_batch keys on
+        // every run, so expired entries past the window were never removed.
+        let dir = temp_dir("sweep_rotate");
+        let cfg = StorageConfig {
+            cache_dir: dir.to_string_lossy().into_owned(),
+            map_size_bytes: 32 * 1024 * 1024,
+            inline_threshold_bytes: 16,
+            max_disk_bytes: 0,
+            max_readers: 64,
+        };
+        let db = LmdbDiskBackend::open(cfg).unwrap();
+        for i in 0..600u64 {
+            let seq = db.next_seq().unwrap();
+            let m = make_meta(seq, 5000, 3600, vec![]);
+            db.set(&format!("afresh_{i}"), &m, b"body").unwrap();
+        }
+        for i in 0..100u64 {
+            let seq = db.next_seq().unwrap();
+            let mut m = make_meta(seq, 1000, 1, vec![]);
+            m.swr = 0;
+            m.sie = 0;
+            db.set(&format!("zexp_{i}"), &m, b"body").unwrap();
+        }
+        let mut removed = 0u64;
+        for _ in 0..3 {
+            removed += db.sweep(500, 5000).unwrap().removed_invalid;
+        }
+        assert_eq!(removed, 100);
+        assert_eq!(db.stats().unwrap().entries, 600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_sweep_expired_and_lru() {
         let dir = temp_dir("sweep");
         let cfg = StorageConfig {

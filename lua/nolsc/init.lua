@@ -50,6 +50,11 @@ function M.init_worker()
             local rep, serr = worker_ctx.storage:sweep(batch, ngx.time())
             if not rep then
                 ngx.log(ngx.WARN, "nolsc janitor sweep error: ", tostring(serr))
+            elseif (rep.removed_invalid or 0) > 0 or (rep.removed_lru or 0) > 0 then
+                ngx.log(ngx.WARN, "nolsc janitor sweep: scanned=", tostring(rep.scanned),
+                    " removed_invalid=", tostring(rep.removed_invalid),
+                    " removed_lru=", tostring(rep.removed_lru),
+                    " remaining=", tostring(rep.remaining_entries))
             end
         end)
     end

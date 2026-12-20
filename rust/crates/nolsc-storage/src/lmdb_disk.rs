@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crc32fast::Hasher as Crc32;
 use heed::types::Bytes;
@@ -40,6 +41,8 @@ pub struct LmdbDiskBackend {
     db_global_epochs: ByteDb,
     db_seq: ByteDb,
     tmp_counter: AtomicU64,
+    // Last meta key examined by sweep(); rotations start strictly after it.
+    sweep_cursor: Mutex<Vec<u8>>,
 }
 
 fn map_heed(e: heed::Error) -> (i32, String) {
@@ -139,6 +142,7 @@ impl LmdbDiskBackend {
             db_global_epochs,
             db_seq,
             tmp_counter: AtomicU64::new(1),
+            sweep_cursor: Mutex::new(Vec::new()),
         })
     }
 
@@ -209,6 +213,7 @@ impl LmdbDiskBackend {
         let meta: EntryMeta = serde_json::from_slice(meta_bytes).map_err(map_json)?;
         self.db_meta.delete(wtxn, key.as_bytes()).map_err(map_heed)?;
         self.db_inline.delete(wtxn, key.as_bytes()).map_err(map_heed)?;
+        self.db_vary.delete(wtxn, key.as_bytes()).map_err(map_heed)?;
 
         if meta.body_location == BodyLocation::Blob {
             self.remove_blob_best_effort(key, None);
@@ -579,17 +584,69 @@ impl StorageBackend for LmdbDiskBackend {
     }
 
     fn sweep(&self, max_batch: usize, now_ts: u64) -> Result<SweepReport, (i32, String)> {
+        // Rotating window: each run examines the next max_batch meta keys
+        // after a persistent cursor (wrapping at the end), so every entry is
+        // visited within ceil(N/max_batch) runs. Always scanning the first
+        // max_batch keys starved all later keys forever once N > max_batch.
         let mut invalid_keys = Vec::new();
         let mut live_entries: Vec<(String, u64, u64)> = Vec::new(); // (key, last_access, bytes)
-        let mut total_bytes: u64 = 0;
+        let mut window_bytes: u64 = 0;
         let mut scanned: u64 = 0;
+        let mut total_entries: u64 = 0;
 
         {
             let rtxn = self.env.read_txn().map_err(map_heed)?;
-            for item in self.db_meta.iter(&rtxn).map_err(map_heed)? {
-                let (k, v) = item.map_err(map_heed)?;
+            total_entries = self.db_meta.len(&rtxn).map_err(map_heed)?;
+            let target = if max_batch == 0 {
+                total_entries as usize
+            } else {
+                (max_batch as u64).min(total_entries) as usize
+            };
+            let cursor = self
+                .sweep_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            // Collect the window's keys (key-only pass; skipped keys are not
+            // JSON-parsed or validity-checked).
+            let mut window_keys: Vec<Vec<u8>> = Vec::with_capacity(target);
+            if target > 0 {
+                for item in self.db_meta.iter(&rtxn).map_err(map_heed)? {
+                    let (k, _v) = item.map_err(map_heed)?;
+                    if cursor.is_empty() || k.as_ref() > cursor.as_slice() {
+                        window_keys.push(k.to_vec());
+                        if window_keys.len() >= target {
+                            break;
+                        }
+                    }
+                }
+                if window_keys.len() < target {
+                    for item in self.db_meta.iter(&rtxn).map_err(map_heed)? {
+                        let (k, _v) = item.map_err(map_heed)?;
+                        if k.as_ref() <= cursor.as_slice() {
+                            window_keys.push(k.to_vec());
+                            if window_keys.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut cur = self.sweep_cursor.lock().unwrap_or_else(|e| e.into_inner());
+                match window_keys.last() {
+                    Some(last) => *cur = last.clone(),
+                    None => cur.clear(),
+                }
+            }
+
+            for k in &window_keys {
                 scanned += 1;
                 let key_str = String::from_utf8_lossy(k).into_owned();
+                let Some(v) = self.db_meta.get(&rtxn, k).map_err(map_heed)? else {
+                    continue;
+                };
                 let Ok(meta) = serde_json::from_slice::<EntryMeta>(v) else {
                     invalid_keys.push(key_str);
                     continue;
@@ -600,11 +657,8 @@ impl StorageBackend for LmdbDiskBackend {
                 if state == "invalid" && (meta.sie == 0 || now_ts > effective_ttl_end) {
                     invalid_keys.push(key_str);
                 } else {
-                    total_bytes = total_bytes.saturating_add(meta.body_size);
+                    window_bytes = window_bytes.saturating_add(meta.body_size);
                     live_entries.push((key_str, meta.last_access, meta.body_size));
-                }
-                if max_batch > 0 && scanned as usize >= max_batch {
-                    break;
                 }
             }
         }
@@ -612,28 +666,36 @@ impl StorageBackend for LmdbDiskBackend {
         let mut removed_invalid: u64 = 0;
         let mut removed_lru: u64 = 0;
 
-        let mut lru_keys = Vec::new();
-        if self.cfg.max_disk_bytes > 0 && total_bytes > self.cfg.max_disk_bytes {
-            live_entries.sort_by_key(|e| e.1);
-            for (k, _la, sz) in live_entries.iter() {
-                if total_bytes <= self.cfg.max_disk_bytes {
-                    break;
+        // LRU within this window against its proportional share of the disk
+        // budget (exact budget on a full scan). Rotations converge globally.
+        let mut total_bytes = window_bytes;
+        if self.cfg.max_disk_bytes > 0 && total_entries > 0 && scanned > 0 {
+            let share = ((self.cfg.max_disk_bytes as u128 * scanned as u128) / total_entries as u128) as u64;
+            if total_bytes > share {
+                live_entries.sort_by_key(|e| e.1);
+                let mut lru_keys = Vec::new();
+                for (k, _la, sz) in live_entries.iter() {
+                    if total_bytes <= share {
+                        break;
+                    }
+                    lru_keys.push(k.clone());
+                    total_bytes = total_bytes.saturating_sub(*sz);
                 }
-                lru_keys.push(k.clone());
-                total_bytes = total_bytes.saturating_sub(*sz);
+                let mut wtxn = self.env.write_txn().map_err(map_heed)?;
+                for kk in lru_keys {
+                    if self.remove_entry_internal(&mut wtxn, &kk)? {
+                        removed_lru += 1;
+                    }
+                }
+                wtxn.commit().map_err(map_heed)?;
             }
         }
 
-        if !invalid_keys.is_empty() || !lru_keys.is_empty() {
+        if !invalid_keys.is_empty() {
             let mut wtxn = self.env.write_txn().map_err(map_heed)?;
             for k in invalid_keys {
                 if self.remove_entry_internal(&mut wtxn, &k)? {
                     removed_invalid += 1;
-                }
-            }
-            for k in lru_keys {
-                if self.remove_entry_internal(&mut wtxn, &k)? {
-                    removed_lru += 1;
                 }
             }
             wtxn.commit().map_err(map_heed)?;
