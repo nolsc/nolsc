@@ -1,0 +1,7 @@
+# Local Nginx / OpenResty Overrides & Runtime Dirs
+nolsc.config.local.lua
+*.local.conf
+*_temp/
+logs/
+*.pid
+*.log

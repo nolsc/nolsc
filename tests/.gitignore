@@ -1,0 +1,11 @@
+# Python / Lua / PHP Test Caches & Temporary Fixtures
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+luacov.*.out
+.phpunit.result.cache
+tmp/
+*.mdb
+*.blob

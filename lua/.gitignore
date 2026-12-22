@@ -1,0 +1,9 @@
+# Lua / LuaJIT / OpenResty
+*.luac
+luac.out
+lua_modules/
+resty_modules/
+.luarocks/
+luacov.stats.out
+luacov.report.out
+*.so

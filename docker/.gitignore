@@ -1,0 +1,12 @@
+# Docker Compose Overrides, Env & Volume Data
+docker-compose.override.yml
+.env
+.env.*
+!.env.example
+data/
+cache/
+volumes/
+
+# Python Mock Origin Cache
+**/__pycache__/
+**/*.py[cod]

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NoLSC — OpenResty + Rust Cache Control Plane</title>
+  <style>
+    :root {
+      --bg: #0b1020; --card: #121930; --border: #232f54; --text: #e8eefc;
+      --muted: #8b98b8; --accent: #4f8cff; --ok: #2bd48f; --warn: #f5b942; --err: #ff5c7a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); padding: 24px;
+    }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.4rem; letter-spacing: 0.4px; }
+    .sub { color: var(--muted); font-size: 0.88rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px;
+    }
+    .kpi-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-val { font-size: 1.8rem; font-weight: 700; margin-top: 6px; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin: 10px 0 4px; }
+    input, select, textarea {
+      width: 100%; background: #0b1020; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 8px 10px; font-size: 0.9rem;
+    }
+    button {
+      background: var(--accent); color: #fff; border: none; border-radius: 6px;
+      padding: 9px 14px; font-weight: 600; cursor: pointer; margin-top: 12px;
+    }
+    button.secondary { background: #263358; }
+    button.danger { background: var(--err); }
+    pre {
+      background: #080c18; border: 1px solid var(--border); border-radius: 6px;
+      padding: 12px; overflow: auto; max-height: 280px; font-size: 0.82rem; color: #b9c9ef;
+    }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .pill {
+      display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: #1b2848; color: var(--ok);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NoLSC Control Plane</h1>
+      <div class="sub">OpenResty LuaJIT + Rust (LMDB, ESI, Zstd/Brotli/Gzip) Page Cache</div>
+    </div>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="Admin Bearer Token" style="width:230px" />
+      <button onclick="saveToken()" style="margin-top:0">Connect</button>
+      <button class="secondary" onclick="refreshAll()" style="margin-top:0">Refresh</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-label">Hit Ratio</div><div class="kpi-val" id="kpiRatio">-</div></div>
+    <div class="card"><div class="kpi-label">Cached Objects</div><div class="kpi-val" id="kpiObjects">-</div></div>
+    <div class="card"><div class="kpi-label">Storage Used</div><div class="kpi-val" id="kpiBytes">-</div></div>
+    <div class="card"><div class="kpi-label">Total Purges</div><div class="kpi-val" id="kpiPurges">-</div></div>
+    <div class="card"><div class="kpi-label">Crawler Status</div><div class="kpi-val" id="kpiCrawler">-</div></div>
+  </div>
+
+  <div class="two-col">
+    <div class="card">
+      <h3 style="margin-top:0">Smart Purge Console</h3>
+      <label>Virtual Host</label>
+      <input id="purgeVhost" value="localhost" />
+      <label>Target Type & Mode</label>
+      <div class="row">
+        <select id="purgeType">
+          <option value="tag">Tag (comma-separated)</option>
+          <option value="prefix">Tag Prefix (comma-separated)</option>
+          <option value="url">Exact URL Path</option>
+          <option value="all">Purge All (*)</option>
+        </select>
+        <select id="purgeMode">
+          <option value="hard">Hard Purge</option>
+          <option value="stale">Stale Purge (SWR)</option>
+        </select>
+      </div>
+      <label>Target Value</label>
+      <input id="purgeTarget" placeholder="e.g. post-42,home or /blog/hello" />
+      <button onclick="runPurge()">Execute Purge</button>
+      <pre id="purgeResult">Ready.</pre>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Cache Key & Epoch Inspector</h3>
+      <label>URL (full URL or path)</label>
+      <input id="inspectUrl" value="http://localhost:8080/" />
+      <label>Virtual Host Override (optional)</label>
+      <input id="inspectVhost" placeholder="localhost" />
+      <button onclick="runInspect()">Inspect Entry</button>
+      <pre id="inspectResult">Enter a URL to inspect its SHA-256 key, Vary spec, tags & TTL.</pre>
+    </div>
+  </div>
+
+  <div class="two-col">
+    <div class="card">
+      <h3 style="margin-top:0">Sitemap & Vary Crawler</h3>
+      <label>Sitemap URL</label>
+      <input id="crawlSitemap" value="http://127.0.0.1:8080/sitemap.xml" />
+      <label>Target Host Header</label>
+      <input id="crawlVhost" value="localhost" />
+      <div class="row">
+        <button onclick="startCrawler()">Start Crawl</button>
+        <button class="danger" onclick="stopCrawler()">Stop</button>
+      </div>
+      <pre id="crawlResult">Idle.</pre>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Live Engine & Storage Stats</h3>
+      <pre id="statsJson">Connect with Admin Token to load stats...</pre>
+    </div>
+  </div>
+
+  <script>
+    const tokenEl = document.getElementById("tokenInput");
+    tokenEl.value = sessionStorage.getItem("nolsc_token") || "";
+
+    function saveToken() {
+      sessionStorage.setItem("nolsc_token", tokenEl.value.trim());
+      refreshAll();
+    }
+
+    async function api(path, opts = {}) {
+      const tok = tokenEl.value.trim();
+      const headers = Object.assign({ "Authorization": "Bearer " + tok }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function fmtBytes(b) {
+      if (!b) return "0 B";
+      const u = ["B", "KB", "MB", "GB"];
+      let i = 0;
+      while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+      return b.toFixed(1) + " " + u[i];
+    }
+
+    async function refreshAll() {
+      try {
+        const data = await api("/_nolsc/api/v1/stats");
+        document.getElementById("kpiRatio").textContent = ((data.metrics.hit_ratio || 0) * 100).toFixed(1) + "%";
+        document.getElementById("kpiObjects").textContent = data.storage.entries ?? 0;
+        document.getElementById("kpiBytes").textContent = fmtBytes(data.storage.total_bytes || 0);
+        document.getElementById("kpiPurges").textContent = data.metrics.purges ?? 0;
+        document.getElementById("kpiCrawler").textContent = data.crawler.status || "idle";
+        document.getElementById("statsJson").textContent = JSON.stringify(data, null, 2);
+        document.getElementById("crawlResult").textContent = JSON.stringify(data.crawler, null, 2);
+      } catch (e) {
+        document.getElementById("statsJson").textContent = "Error: " + e.message;
+      }
+    }
+
+    async function runPurge() {
+      const type = document.getElementById("purgeType").value;
+      const mode = document.getElementById("purgeMode").value;
+      const vhost = document.getElementById("purgeVhost").value.trim() || "localhost";
+      const raw = document.getElementById("purgeTarget").value.trim();
+      const body = { vhost, mode };
+      if (type === "all") body.all = true;
+      else if (type === "tag") body.tags = raw.split(",").map(s => s.trim()).filter(Boolean);
+      else if (type === "prefix") body.prefixes = raw.split(",").map(s => s.trim()).filter(Boolean);
+      else if (type === "url") body.urls = raw.split(",").map(s => s.trim()).filter(Boolean);
+      try {
+        const res = await api("/_nolsc/api/v1/purge", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        document.getElementById("purgeResult").textContent = JSON.stringify(res, null, 2);
+        refreshAll();
+      } catch (e) {
+        document.getElementById("purgeResult").textContent = "Error: " + e.message;
+      }
+    }
+
+    async function runInspect() {
+      const url = encodeURIComponent(document.getElementById("inspectUrl").value.trim());
+      const vhost = encodeURIComponent(document.getElementById("inspectVhost").value.trim());
+      try {
+        const res = await api(`/_nolsc/api/v1/inspect?url=${url}${vhost ? "&vhost=" + vhost : ""}`);
+        document.getElementById("inspectResult").textContent = JSON.stringify(res, null, 2);
+      } catch (e) {
+        document.getElementById("inspectResult").textContent = "Error: " + e.message;
+      }
+    }
+
+    async function startCrawler() {
+      const sitemap_url = document.getElementById("crawlSitemap").value.trim();
+      const vhost = document.getElementById("crawlVhost").value.trim() || "localhost";
+      try {
+        const res = await api("/_nolsc/api/v1/crawler/start", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sitemap_url, vhost })
+        });
+        document.getElementById("crawlResult").textContent = JSON.stringify(res, null, 2);
+      } catch (e) {
+        document.getElementById("crawlResult").textContent = "Error: " + e.message;
+      }
+    }
+
+    async function stopCrawler() {
+      try {
+        const res = await api("/_nolsc/api/v1/crawler/stop", { method: "POST" });
+        document.getElementById("crawlResult").textContent = JSON.stringify(res, null, 2);
+      } catch (e) {
+        document.getElementById("crawlResult").textContent = "Error: " + e.message;
+      }
+    }
+
+    if (tokenEl.value) refreshAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Optional Alpine (musl) multi-stage build
+FROM rust:1.100-alpine AS rust-builder
+
+RUN apk add --no-cache musl-dev gcc make
+
+WORKDIR /build/rust
+COPY rust/Cargo.toml rust/Cargo.lock* ./
+COPY rust/crates ./crates
+
+# Dynamic cdylibs on musl require -crt-static so LuaJIT ffi.load/dlopen works cleanly
+ENV RUSTFLAGS="-C target-feature=-crt-static"
+RUN cargo build --workspace --release && \
+    mkdir -p /out && \
+    cp /build/rust/target/release/libnolsc_storage.so /out/ && \
+    cp /build/rust/target/release/libnolsc_esi.so /out/ && \
+    cp /build/rust/target/release/libnolsc_compress.so /out/
+
+FROM openresty/openresty:1.31-alpine-fat
+
+RUN apk add --no-cache libgcc bash curl python3 && \
+    mkdir -p /usr/local/nolsc/lib /usr/local/nolsc/lua /usr/local/nolsc/conf /usr/local/nolsc/admin-ui /usr/local/nolsc/bin /var/cache/nolsc && \
+    chmod 777 /var/cache/nolsc
+
+COPY --from=rust-builder /out/*.so /usr/local/nolsc/lib/
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/local/nolsc/
+COPY lua/ /usr/local/nolsc/lua/
+COPY conf/ /usr/local/nolsc/conf/
+COPY conf/nolsc/ /usr/local/openresty/nginx/conf/nolsc/
+COPY admin-ui/ /usr/local/nolsc/admin-ui/
+COPY bin/nolsc-cli /usr/local/nolsc/bin/nolsc-cli
+COPY tests/ /usr/local/nolsc/tests/
+
+RUN chmod +x /usr/local/nolsc/bin/nolsc-cli && \
+    ln -sf /usr/local/nolsc/bin/nolsc-cli /usr/local/bin/nolsc-cli
+
+ENV NOLSC_LIB_DIR=/usr/local/nolsc/lib
+ENV NOLSC_CACHE_DIR=/var/cache/nolsc
+
+EXPOSE 8080 8081 9080
+
+CMD ["/usr/local/openresty/bin/openresty", "-c", "/usr/local/nolsc/conf/nginx.conf", "-g", "daemon off;"]
