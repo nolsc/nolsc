@@ -36,6 +36,10 @@ function M.defaults()
             litespeed_compat_headers = true,
             debug_headers = false,
             debug_logs = false, -- emit [cache] action logs (hit/miss/store/bypass/revalidate/ESI) at INFO
+            ncl_program = env_or("NOLSC_NCL_PROGRAM", ""),
+            ncl_unsafe_env = false,
+            ncl_max_restarts = 4,
+            ncl_max_retries = 2,
             anon_private_shared = false, -- true: cookie-less clients share one private scope (guest); false: per-client nolsc_priv injected through ESI
             trust_forwarded_headers = true, -- trust X-Forwarded-* / X-Real-IP / Forwarded (scheme, client IP, host) behind a TLS-terminating proxy; set false if directly exposed
             trusted_proxies = {}, -- when non-empty, forwarded headers are only trusted from these peer IPs/CIDRs
