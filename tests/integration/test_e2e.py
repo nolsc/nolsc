@@ -677,8 +677,113 @@ def test_12_restart_persistence():
     assert req(PROXY_PORT, "/override")[1]["x-nolsc-cache"] == "miss"
 
 
+def test_ncl_builtin_isolation():
+    print("-> [NCL:builtin] Pure Standard HTTP isolation (zero LiteSpeed behavior)...")
+    reset_all()
+    # /public only sets X-LiteSpeed-Cache-Control: public,max-age=60 -> must NOT cache in builtin
+    st, h1, _sc, _b1 = req(PROXY_PORT, "/public")
+    assert st == 200
+    assert "x-litespeed-cache" not in h1, f"builtin must not emit X-LiteSpeed-Cache: {h1}"
+    assert h1.get("x-nolsc-cache") == "bypass", f"builtin must ignore X-LiteSpeed-Cache-Control: {h1}"
+    st, h2, _sc, _b2 = req(PROXY_PORT, "/public")
+    assert st == 200 and h2.get("x-nolsc-cache") == "bypass"
+
+    # Standard HTTP (/std-http: Cache-Control s-maxage, Surrogate-Key, Vary) MUST still work
+    st, hs1, _sc, bs1 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert st == 200 and hs1["x-nolsc-cache"] == "miss" and "lang=en-US" in bs1.decode()
+    assert "x-litespeed-cache" not in hs1
+    st, hs2, _sc, bs2 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert st == 200 and hs2["x-nolsc-cache"] == "hit" and bs2 == bs1
+    st, hs3, _sc, _bs3 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "fr-FR"})
+    assert st == 200 and hs3["x-nolsc-cache"] == "miss"
+
+    # Purge via Surrogate-Key tag still works in builtin
+    st, _rh, res = admin_req("/_nolsc/api/v1/purge", "POST", {"vhost": "localhost", "tags": ["std-item-9"]})
+    assert st == 200 and res["ok"]
+    st, hs4, _sc, _bs4 = req(PROXY_PORT, "/std-http", headers={"Accept-Language": "en-US"})
+    assert hs4["x-nolsc-cache"] == "miss"
+
+    # FastCGI: LSCACHE_ADV_CACHE and HTTP_X_LSCACHE must NOT be sent upstream in builtin mode
+    st, hf, _sc, bf = req(FCGI_PORT, "/hello-php")
+    assert st == 200
+    df = json.loads(bf.decode())
+    assert not df.get("lscache_adv_cache"), f"builtin must not send LSCACHE_ADV_CACHE: {df}"
+    assert not df.get("http_x_lscache"), f"builtin must not send HTTP_X_LSCACHE: {df}"
+    print("NCL BUILTIN ISOLATION SUITE PASSED!")
+
+
+def test_ncl_custom_vcl_lifecycle():
+    print("-> [NCL:custom] Full VCL lifecycle, extends='litespeed', restart/retry & body mutation...")
+    reset_all()
+    # ncl_recv -> synth + ncl_synth header
+    st, hs, _sc, bs = req(PROXY_PORT, "/vcl-synth")
+    assert st == 418 and hs.get("x-ncl-synth") == "1", f"expected 418 synth: {st} {hs}"
+    assert "Teapot" in bs.decode()
+
+    # ncl_recv -> restart (bounded by ncl_max_restarts -> 503)
+    st, _hr, _sc, br = req(PROXY_PORT, "/vcl-restart")
+    assert st == 503 and "Too many restarts" in br.decode(), f"expected 503 restart bound: {st} {br}"
+
+    # ncl_recv -> pipe + ncl_pipe_response
+    st, hp, _sc, _bp = req(PROXY_PORT, "/vcl-pipe")
+    assert st == 404 or st == 200
+    assert hp.get("x-ncl-pipe-response") == "1", f"expected X-NCL-Pipe-Response: {hp}"
+
+    # ncl_recv -> purge -> ncl_purge -> ncl_synth (engine emits JSON purge body when synth_state.body is nil)
+    st, hpg, _sc, bpg = req(PROXY_PORT, "/vcl-purge", method="PURGE")
+    assert st == 200 and hpg.get("x-ncl-synth") == "1"
+    purge_data = json.loads(bpg.decode())
+    assert purge_data.get("ok") is True and purge_data.get("url") == "/vcl-purge", f"unexpected purge body: {purge_data}"
+
+    # ncl_hash (X-Tier splits cache key) + ncl_backend_response + ncl_deliver + extends=litespeed
+    st, h1, _sc, b1 = req(PROXY_PORT, "/public", headers={"X-Tier": "free"})
+    assert st == 200 and h1["x-nolsc-cache"] == "miss"
+    assert h1.get("x-ncl-custom") == "ok"
+    assert h1.get("x-ncl-backend-response") == "1"
+    assert h1.get("x-litespeed-cache") == "miss"  # extends="litespeed"
+
+    st, h2, _sc, b2 = req(PROXY_PORT, "/public", headers={"X-Tier": "free"})
+    assert st == 200 and h2["x-nolsc-cache"] == "hit" and b2 == b1
+    assert h2.get("x-litespeed-cache") == "hit"
+
+    # Different X-Tier -> separate cache entry (MISS)
+    st, h3, _sc, _b3 = req(PROXY_PORT, "/public", headers={"X-Tier": "pro"})
+    assert st == 200 and h3["x-nolsc-cache"] == "miss"
+
+    # ncl_hit -> pass override via X-Force-Pass
+    st, hfp, _sc, _bfp = req(PROXY_PORT, "/public", headers={"X-Tier": "free", "X-Force-Pass": "1"})
+    assert st == 200 and hfp.get("x-ncl-custom") == "ok"
+
+    # ncl_deliver header-only preserves gzip edge variant
+    st, hgz, _sc, raw_gz = req(PROXY_PORT, "/public", headers={"X-Tier": "free", "Accept-Encoding": "gzip"})
+    assert st == 200 and hgz["x-nolsc-cache"] == "hit" and hgz.get("content-encoding") == "gzip"
+    assert "Public Page #1" in gzip.decompress(raw_gz).decode()
+
+    # ncl_deliver body mutation appends marker and serves identity
+    st, hmut, _sc, bmut = req(PROXY_PORT, "/public", headers={"X-Tier": "free", "X-Mutate-Body": "1", "Accept-Encoding": "gzip"})
+    assert st == 200 and "<!--NCL-->" in bmut.decode() and "content-encoding" not in hmut
+
+    # ncl_backend_response retry
+    st, hrt, _sc, _brt = req(PROXY_PORT, "/vcl-retry", headers={"X-Retry-Key": "e2e-1"})
+    assert hrt.get("x-ncl-retried") == "2", f"expected retry count 2: {hrt}"
+    print("NCL CUSTOM VCL LIFECYCLE SUITE PASSED!")
+
+
 def main():
     wait_ready()
+    mode = os.environ.get("NOLSC_E2E_MODE", "default")
+    if "--builtin" in sys.argv:
+        mode = "builtin"
+    elif "--custom" in sys.argv:
+        mode = "custom"
+
+    if mode == "builtin":
+        test_ncl_builtin_isolation()
+        return
+    if mode == "custom":
+        test_ncl_custom_vcl_lifecycle()
+        return
+
     tests = [
         test_01_public_cache_and_304,
         test_02_single_origin_compression_and_variants,
