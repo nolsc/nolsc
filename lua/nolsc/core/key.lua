@@ -86,7 +86,7 @@ function M.format_priv_set_cookie(name, val, cfg, is_https)
     return sc
 end
 
-function M.build_request_parts(req, cfg)
+function M.build_request_parts(req, cfg, hash_parts)
     local cache_cfg = cfg.cache or {}
     local vhost = str.lower(req.host or "default")
     local scheme = str.lower(req.scheme or "http")
@@ -94,7 +94,12 @@ function M.build_request_parts(req, cfg)
     local path = req.uri or "/"
     local cquery = str.canonical_query(req.args or "", cache_cfg.strip_query_prefixes, cache_cfg.strip_query_exact)
     local url_key = path .. (cquery ~= "" and ("?" .. cquery) or "")
-    local base_raw = vhost .. "|" .. scheme .. "|" .. method .. "|" .. url_key
+    local base_raw
+    if hash_parts and #hash_parts > 0 then
+        base_raw = table.concat(hash_parts, "|")
+    else
+        base_raw = vhost .. "|" .. scheme .. "|" .. method .. "|" .. url_key
+    end
     local base_key = str.sha256_hex(base_raw)
 
     return {
@@ -109,27 +114,14 @@ function M.build_request_parts(req, cfg)
     }
 end
 
-function M.compute_vary_tuple(req, cookies_map, vary_spec, cfg)
+function M.compute_vary_tuple(req, cookies_map, vary_spec, _cfg)
     -- Origin-declared no-vary (persisted in the vary spec): the entry is
     -- keyed with an empty tuple at store time, so lookup must match.
     if vary_spec and vary_spec.no_vary then
         return ""
     end
-    local cache_cfg = cfg.cache or {}
     local headers = req.headers or {}
     local parts = {}
-
-    if cache_cfg.vary_webp then
-        parts[#parts + 1] = "img=" .. str.detect_image_fmt(headers["accept"])
-    end
-    if cache_cfg.vary_mobile then
-        parts[#parts + 1] = "dev=" .. str.detect_mobile(headers["user-agent"])
-    end
-
-    local lsc_cookie = cache_cfg.vary_lscache_cookie or "_lscache_vary"
-    if cookies_map[lsc_cookie] and cookies_map[lsc_cookie] ~= "" then
-        parts[#parts + 1] = "lscv=" .. tostring(cookies_map[lsc_cookie])
-    end
 
     if vary_spec then
         for _, hname in ipairs(vary_spec.headers or {}) do

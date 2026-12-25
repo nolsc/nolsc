@@ -87,8 +87,8 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
         return { cacheable = false, reason = "explicit_no_cache", esi = esi_enabled }
     end
 
-    -- Set-Cookie handling: do not cache Set-Cookie responses publicly unless explicitly LiteSpeed public
-    if parsed.set_cookie and scope == "public" and not parsed.has_litespeed then
+    -- Set-Cookie handling: do not cache Set-Cookie responses publicly unless explicitly allowed (e.g. by NCL).
+    if parsed.set_cookie and scope == "public" and not parsed.allow_set_cookie then
         return { cacheable = false, reason = "set_cookie", esi = esi_enabled }
     end
 
