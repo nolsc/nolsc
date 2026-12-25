@@ -58,7 +58,8 @@ The control plane on `:9080` is isolated from the data plane and guarded by a Be
 
 ## Architecture Highlights
 
-- **Dual Protocol Parity**: Supports `X-LiteSpeed-Cache-Control`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Purge`, `X-LiteSpeed-Vary`, `X-LSCACHE` (`LSCACHE_ADV_CACHE=1` on FastCGI) **plus** Standard HTTP (RFC 9111 `Cache-Control`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`, `Vary`, `ETag`/`304`, `Last-Modified`, `Surrogate-Key`, `Cache-Tag`, RFC 9211 `Cache-Status`). `X-LiteSpeed-*` / `X-NoLSC-*` directives override standard headers when present; internal origin headers are stripped from client responses unless `cache.debug_headers = true`.
+- **VCL-Faithful Programmable NCL Layer**: `engine.lua` runs a pure **Varnish-VCL-style state machine** (`ncl_recv`, `ncl_hash`, `ncl_hit`, `ncl_miss`, `ncl_pass`, `ncl_pipe`, `ncl_pipe_response`, `ncl_purge`, `ncl_backend_fetch`, `ncl_backend_response`, `ncl_backend_error`, `ncl_deliver`, `ncl_synth`) with bounded `restart`/`retry`, case-insensitive `.http` metatables, and a lazy `ctx.resp.body` getter that preserves zero-CPU pre-compressed edge variants for header-only `ncl_deliver` hooks. LiteSpeed compatibility (`X-LiteSpeed-*`, `X-LiteSpeed-Purge2`, `X-LSCACHE`, `LSCACHE_*` FastCGI params, `X-LiteSpeed-Cache`) lives in the default **`litespeed` NCL program** (`lua/nolsc/ncl/litespeed.lua`), cleanly separated from the zero-LiteSpeed Standard HTTP **`builtin` program** (`lua/nolsc/ncl/builtin.lua`). Custom user NCL files (see `conf/nolsc.ncl.example.lua`) run in a safe allowlist sandbox by default (opt-in `cache.ncl_unsafe_env = true`) and can inherit from `builtin` or set `M.extends = "litespeed"`.
+- **Dual Protocol Parity**: Supports `X-LiteSpeed-Cache-Control`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Purge`, `X-LiteSpeed-Vary`, `X-LSCACHE` (`LSCACHE_ADV_CACHE=1` on FastCGI) via the default `litespeed` NCL program, **plus** Standard HTTP (RFC 9111 `Cache-Control`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`, `Vary`, `ETag`/`304`, `Last-Modified`, `Surrogate-Key`, `Cache-Tag`, RFC 9211 `Cache-Status`) in `builtin`. `X-LiteSpeed-*` / `X-NoLSC-*` directives override standard headers when present; internal origin headers are stripped from client responses unless `cache.debug_headers = true`.
 - **Modular Rust FFI Core (`rust/crates/`)**, called from LuaJIT via FFI with a `catch_unwind` panic boundary:
   - `libnolsc_storage.so`: Rust `StorageBackend` trait + embedded **LMDB (`heed`)** + sharded atomic disk blobs (`> 64 KB`) with CRC32, O(1) generational tag/prefix/URL/global purge epochs, and a cooperative janitor (rotating expiry sweep + LRU eviction).
   - `libnolsc_esi.so`: Linear zero-backtracking O(N) ESI parser (`<esi:include>`, `<esi:inline>`, `<esi:remove>`, `<esi:comment>`, `<!--esi ... -->`).
@@ -102,8 +103,11 @@ Central config: `conf/nolsc.config.lua` (per-vhost overrides under `vhosts`). Ru
 | `NOLSC_INTERNAL_SECRET` | `nolsc-dev-internal-secret` | SWR background-revalidation secret — **change in production** |
 | `NOLSC_CACHE_DIR` | `/var/cache/nolsc` | LMDB + blob storage directory |
 | `NOLSC_PROXY_PORT` | `8080` | Loopback port for background revalidation |
+| `NOLSC_NCL_PROGRAM` | `litespeed` | NCL program: `litespeed` (default), `builtin` (pure Standard HTTP), or path to a custom `.lua` file |
 
-Key `storage`/`cache` settings: `storage.driver` (`lmdb_disk`|`memory`), `storage.cache_dir`, `storage.map_size_bytes`, `storage.max_disk_bytes`, `storage.janitor_interval_sec`/`janitor_batch_size`, `cache.default_public_ttl`, `cache.default_swr`/`default_sie`, `cache.trust_forwarded_headers`, `cache.trusted_proxies`, `cache.debug_headers`/`debug_logs`.
+Key `storage`/`cache` settings: `storage.driver` (`lmdb_disk`|`memory`), `storage.cache_dir`, `storage.map_size_bytes`, `storage.max_disk_bytes`, `storage.janitor_interval_sec`/`janitor_batch_size`, `cache.default_public_ttl`, `cache.default_swr`/`default_sie`, `cache.ncl_program`, `cache.ncl_unsafe_env` (`false`), `cache.ncl_max_restarts` (`4`), `cache.ncl_max_retries` (`2`), `cache.trust_forwarded_headers`, `cache.trusted_proxies`, `cache.debug_headers`/`debug_logs`.
+
+See [`conf/nolsc.ncl.example.lua`](conf/nolsc.ncl.example.lua) for a full VCL-style NCL template with sandbox and `M.extends` documentation.
 
 ## Purging
 
@@ -143,8 +147,11 @@ NoLSC ships **no TLS listeners** — terminate TLS in NoLSC with your own `ssl` 
 
 ```bash
 make test-rust      # cargo test --workspace (in the rust:1.100-bookworm builder image)
-make test-lua       # LuaJIT FFI + unit suites inside the running stack (requires `make up`)
+make test-lua       # 14 LuaJIT FFI, protocol & NCL unit suites inside the running stack (requires `make up`)
 make test-e2e       # 12-suite Python E2E: proxy, FastCGI, ESI, compression, SWR, stampede, crawler, restart persistence
+# Optional NCL VCL lifecycle & builtin isolation E2E modes:
+docker compose -f docker/docker-compose.yml -f tests/integration/ncl_vcl/compose.builtin.yml up -d nolsc && NOLSC_E2E_MODE=builtin python3 tests/integration/test_e2e.py
+docker compose -f docker/docker-compose.yml -f tests/integration/ncl_vcl/compose.custom.yml up -d nolsc && NOLSC_E2E_MODE=custom python3 tests/integration/test_e2e.py
 make test-alpine    # Alpine musl image build + LuaJIT smoke test
 make test-all       # all of the above
 make load-storage   # storage-backend load test (requires `make up`; LOAD_BACKEND=memory to benchmark the RAM driver)
