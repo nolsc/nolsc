@@ -1014,7 +1014,7 @@ function M.handle(ctx, is_esi_subrequest)
                 ncl_ctx.bereq.args = req.args
                 ncl_ctx.bereq.host = req.headers["host"] or req.host
                 ncl_ctx.bereq.http = ncl_headers.new(ncl_ctx.req.http.to_map())
-                -- Run parent-first pre-upstream defaults (e.g. LiteSpeed X-LSCACHE / fastcgi_params)
+                -- Run parent-first pre-upstream defaults before downstream hooks
                 ncl_loader.run_init_bereq(cfg, ncl_ctx)
 
                 if act == "restart" then

@@ -405,4 +405,6 @@ function M.run_hook(hook_name, cfg, ctx)
     return nil
 end
 
+M.VALID_RETURNS = VALID_RETURNS
+
 return M
