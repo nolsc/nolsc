@@ -38,6 +38,7 @@ function M.defaults()
             debug_logs = false, -- emit [cache] action logs (hit/miss/store/bypass/revalidate/ESI) at INFO
             ncl_program = env_or("NOLSC_NCL_PROGRAM", ""),
             ncl_unsafe_env = false,
+            ncl_reload_check_sec = 2,
             ncl_max_restarts = 4,
             ncl_max_retries = 2,
             anon_private_shared = false, -- true: cookie-less clients share one private scope (guest); false: per-client nolsc_priv injected through ESI

@@ -67,14 +67,7 @@ function M.ncl_pass(_ctx)
     return "fetch"
 end
 
-function M.ncl_hash(ctx)
-    local req = ctx.req
-    if ctx.nolsc and ctx.nolsc.hash_data and req then
-        if req.host then ctx.nolsc.hash_data(req.host) end
-        if req.scheme then ctx.nolsc.hash_data(req.scheme) end
-        if req.method then ctx.nolsc.hash_data(req.method) end
-        if req.url_key then ctx.nolsc.hash_data(req.url_key) end
-    end
+function M.ncl_hash(_ctx)
     return "lookup"
 end
 

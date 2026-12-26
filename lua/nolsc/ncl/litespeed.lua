@@ -15,14 +15,14 @@ local function set_upstream_params(ctx)
     end
     local cfg = ctx.cfg
     local vary_cookie = (cfg and cfg.cache and cfg.cache.vary_lscache_cookie) or "_lscache_vary"
-    if ctx.bereq.http then
+    if ctx.bereq.http and ctx.bereq.http["X-LSCACHE"] == nil then
         ctx.bereq.http["X-LSCACHE"] = "on,crawler,esi"
     end
-    ctx.bereq.fastcgi_params = {
-        LSCACHE_ADV_CACHE = "1",
-        HTTP_X_LSCACHE = "on,crawler,esi",
-        LSCACHE_VARY_COOKIE = vary_cookie,
-    }
+    ctx.bereq.fastcgi_params = ctx.bereq.fastcgi_params or {}
+    local fp = ctx.bereq.fastcgi_params
+    if fp.LSCACHE_ADV_CACHE == nil then fp.LSCACHE_ADV_CACHE = "1" end
+    if fp.HTTP_X_LSCACHE == nil then fp.HTTP_X_LSCACHE = "on,crawler,esi" end
+    if fp.LSCACHE_VARY_COOKIE == nil then fp.LSCACHE_VARY_COOKIE = vary_cookie end
 end
 
 local function merge_unique(target, items)
@@ -154,14 +154,8 @@ function M.ncl_hash(ctx)
     return nil
 end
 
-function M.ncl_pipe(ctx)
+function M.ncl_init_bereq(ctx)
     set_upstream_params(ctx)
-    return nil
-end
-
-function M.ncl_backend_fetch(ctx)
-    set_upstream_params(ctx)
-    return nil
 end
 
 function M.ncl_backend_response(ctx)
@@ -296,6 +290,22 @@ function M.ncl_pipe_response(ctx)
     end
     execute_purge_headers(ctx, ctx.resp.http)
     ls_proto.strip_internal_headers(ctx.resp.http, ctx.cfg)
+    local cache_cfg = ctx.cfg and ctx.cfg.cache
+    if not (cache_cfg and cache_cfg.litespeed_compat_headers == false) then
+        ctx.resp.http["X-LiteSpeed-Cache"] = ls_proto.format_cache_status(ctx.resp.cache_status or "bypass", ctx.resp.scope or "public")
+    end
+    return nil
+end
+
+function M.ncl_synth(ctx)
+    if not ctx or not ctx.resp or not ctx.resp.http then
+        return nil
+    end
+    local cache_cfg = ctx.cfg and ctx.cfg.cache
+    if cache_cfg and cache_cfg.litespeed_compat_headers == false then
+        return nil
+    end
+    ctx.resp.http["X-LiteSpeed-Cache"] = ls_proto.format_cache_status(ctx.resp.cache_status or "synth", ctx.resp.scope or "public")
     return nil
 end
 
