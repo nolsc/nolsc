@@ -105,7 +105,7 @@ Central config: `conf/nolsc.config.lua` (per-vhost overrides under `vhosts`). Ru
 | `NOLSC_PROXY_PORT` | `8080` | Loopback port for background revalidation |
 | `NOLSC_NCL_PROGRAM` | `litespeed` | NCL program: `litespeed` (default), `builtin` (pure Standard HTTP), or path to a custom `.lua` file |
 
-Key `storage`/`cache` settings: `storage.driver` (`lmdb_disk`|`memory`), `storage.cache_dir`, `storage.map_size_bytes`, `storage.max_disk_bytes`, `storage.janitor_interval_sec`/`janitor_batch_size`, `cache.default_public_ttl`, `cache.default_swr`/`default_sie`, `cache.ncl_program`, `cache.ncl_unsafe_env` (`false`), `cache.ncl_max_restarts` (`4`), `cache.ncl_max_retries` (`2`), `cache.trust_forwarded_headers`, `cache.trusted_proxies`, `cache.debug_headers`/`debug_logs`.
+Key `storage`/`cache` settings: `storage.driver` (`lmdb_disk`|`memory`), `storage.cache_dir`, `storage.map_size_bytes`, `storage.max_disk_bytes`, `storage.janitor_interval_sec`/`janitor_batch_size`, `cache.default_public_ttl`, `cache.default_swr`/`default_sie`, `cache.ncl_program`, `cache.ncl_unsafe_env` (`false`), `cache.ncl_reload_check_sec` (`2`, automatic file `mtime` hot-reload; or `POST /_nolsc/api/v1/ncl/reload`), `cache.ncl_max_restarts` (`4`), `cache.ncl_max_retries` (`2`), `cache.trust_forwarded_headers`, `cache.trusted_proxies`, `cache.debug_headers`/`debug_logs`.
 
 See [`conf/nolsc.ncl.example.lua`](conf/nolsc.ncl.example.lua) for a full VCL-style NCL template with sandbox and `M.extends` documentation.
 

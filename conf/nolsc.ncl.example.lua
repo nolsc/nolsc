@@ -25,6 +25,12 @@ local M = {
 }
 
 -- Request routing: return "hash" | "pass" | "pipe" | "purge" | "synth" | "restart"
+-- Note on pass vs pipe:
+--   - "pass" from ncl_recv is a soft bypass: skips cache lookup & stampede lock,
+--     still assembles ESI and allows storing per response headers (e.g. private).
+--   - "pass" from ncl_hit, ncl_miss, or ncl_backend_response is a no-store pass.
+--   - "pipe" is a zero-copy streaming bypass (@nolsc_upstream_pass; no ESI/store).
+-- Mutations to ctx.req.{uri,args,host,http} in ncl_recv are propagated.
 function M.ncl_recv(ctx)
     local req = ctx.req
     if req.uri == "/healthz" then
@@ -37,7 +43,10 @@ function M.ncl_recv(ctx)
     return nil
 end
 
--- Cache key contributions: call ctx.nolsc.hash_data(val); return "lookup"
+-- Cache key contributions:
+--   - ctx.nolsc.hash_data(val) is strictly additive to host|scheme|method|url_key.
+--   - ctx.nolsc.set_hash_key(key) replaces the base key (still vhost/scope/vary isolated).
+-- Return "lookup" (or nil to fall through).
 function M.ncl_hash(ctx)
     local currency = ctx.req.cookies and ctx.req.cookies["currency"]
     if currency and currency ~= "" then
@@ -76,13 +85,19 @@ function M.ncl_purge(_ctx)
     return nil
 end
 
--- Before upstream fetch: mutate ctx.bereq.http / ctx.bereq.fastcgi_params; return "fetch" | "abandon"
+-- Parent-first pre-upstream defaults (runs bottom-up: builtin -> litespeed -> user)
+-- Always runs before ncl_pipe / ncl_backend_fetch even if child hooks return early.
+function M.ncl_init_bereq(ctx)
+    ctx.bereq.fastcgi_params.MY_CUSTOM_FLAG = "1"
+end
+
+-- Before upstream fetch: mutate ctx.bereq.{uri,args,host,http,fastcgi_params}; return "fetch" | "abandon"
 function M.ncl_backend_fetch(ctx)
     ctx.bereq.http["X-Edge"] = "nolsc"
     return nil
 end
 
--- After upstream response (status < 500): tune ctx.beresp.{scope,ttl,swr,sie,esi,tags,vary,uncacheable}
+-- After upstream response (status < 500): tune ctx.beresp.{status,scope,ttl,swr,sie,esi,tags,vary,uncacheable}
 -- Return "deliver" | "retry" | "abandon" | "pass"
 function M.ncl_backend_response(ctx)
     if ctx.beresp.http["X-Force-Short-TTL"] == "1" then
@@ -91,7 +106,9 @@ function M.ncl_backend_response(ctx)
     return nil
 end
 
--- After upstream error (status >= 500 or connection failure): return "deliver" | "retry" | "abandon"
+-- After upstream error (status >= 500 or connection failure):
+-- Inspect ctx.error_status and ctx.beresp.{status,http,body,has_stale,serve_stale}.
+-- Return "deliver" | "retry" | "abandon" | "synth"
 function M.ncl_backend_error(_ctx)
     return nil
 end
