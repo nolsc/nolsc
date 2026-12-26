@@ -153,13 +153,33 @@ local function fcgi_var_name(param_key)
     return "nolsc_fcgi_" .. (suffix or lk)
 end
 
-local function apply_bereq_to_ngx(bereq)
+local function apply_bereq_to_ngx(bereq, orig_keys)
     if not bereq then return end
     if bereq.http then
-        for k, v in pairs(bereq.http) do
-            local lk = str.lower(k)
-            if lk ~= "host" and lk ~= "content-length" then
-                ngx.req.set_header(k, v)
+        if type(bereq.http.to_pairs) == "function" then
+            local present = {}
+            for _, pair in ipairs(bereq.http.to_pairs()) do
+                local k, v = pair[1], pair[2]
+                local lk = str.lower(k)
+                if lk ~= "host" and lk ~= "content-length" then
+                    present[lk] = true
+                    ngx.req.set_header(k, v)
+                end
+            end
+            if orig_keys then
+                for _, ok in ipairs(orig_keys) do
+                    local lok = str.lower(ok)
+                    if lok ~= "host" and lok ~= "content-length" and not present[lok] then
+                        ngx.req.clear_header(ok)
+                    end
+                end
+            end
+        else
+            for k, v in pairs(bereq.http) do
+                local lk = str.lower(k)
+                if lk ~= "host" and lk ~= "content-length" then
+                    ngx.req.set_header(k, v)
+                end
             end
         end
     end
@@ -208,10 +228,20 @@ end
 
 local function apply_resp_headers_to_ngx(resp_http, cfg)
     if not resp_http then return end
-    for k, v in pairs(resp_http) do
-        local lk = str.lower(k)
-        if (lk == "content-encoding" or not STRIP_HOP_BY_HOP[lk]) and not status_hdr.should_strip_header(lk, cfg) then
-            ngx.header[k] = v
+    if type(resp_http.keys) == "function" then
+        for _, k in ipairs(resp_http.keys()) do
+            local v = resp_http[k]
+            local lk = str.lower(k)
+            if (lk == "content-encoding" or not STRIP_HOP_BY_HOP[lk]) and not status_hdr.should_strip_header(lk, cfg) then
+                ngx.header[k] = v
+            end
+        end
+    else
+        for k, v in pairs(resp_http) do
+            local lk = str.lower(k)
+            if (lk == "content-encoding" or not STRIP_HOP_BY_HOP[lk]) and not status_hdr.should_strip_header(lk, cfg) then
+                ngx.header[k] = v
+            end
         end
     end
 end
@@ -299,7 +329,10 @@ local function matches_conditional_304(req, meta)
     return false
 end
 
-local function capture_from_origin(req, cfg, bereq, cond_meta)
+local function capture_from_origin(req, cfg, bereq, cond_meta, orig_req_keys)
+    clear_fcgi_vars()
+    apply_bereq_to_ngx(bereq, orig_req_keys)
+
     if cond_meta then
         if cond_meta.etag then
             ngx.req.set_header("If-None-Match", cond_meta.etag)
@@ -307,15 +340,24 @@ local function capture_from_origin(req, cfg, bereq, cond_meta)
         if cond_meta.last_modified then
             ngx.req.set_header("If-Modified-Since", cond_meta.last_modified)
         end
+    else
+        ngx.req.clear_header("If-None-Match")
+        ngx.req.clear_header("If-Modified-Since")
     end
+    -- Force identity from origin AFTER applying bereq.http so canonical zstd/ESI always gets uncompressed bytes.
     ngx.req.set_header("Accept-Encoding", "identity")
-    clear_fcgi_vars()
-    apply_bereq_to_ngx(bereq)
+
+    local cap_uri = (bereq and bereq.uri) or req.uri
+    local cap_args = (bereq and bereq.args ~= nil) and bereq.args or (req.args or "")
+    local cap_host = (bereq and bereq.host)
+        or (bereq and bereq.http and bereq.http["Host"])
+        or req.headers["host"]
+        or req.host
 
     local cap_vars = {
-        nolsc_cap_uri = req.uri,
-        nolsc_cap_args = req.args or "",
-        nolsc_cap_host = req.headers["host"] or req.host,
+        nolsc_cap_uri = cap_uri,
+        nolsc_cap_args = cap_args,
+        nolsc_cap_host = cap_host,
     }
     if bereq and type(bereq.fastcgi_params) == "table" then
         for k, v in pairs(bereq.fastcgi_params) do
@@ -325,12 +367,12 @@ local function capture_from_origin(req, cfg, bereq, cond_meta)
         end
     end
 
-    dbg(cfg, "origin fetch uri=", req_uri(req),
-        " host=", req.host, " esi_sub=", tostring(req.is_esi_subrequest == true),
+    dbg(cfg, "origin fetch uri=", cap_uri .. (cap_args ~= "" and ("?" .. cap_args) or ""),
+        " host=", cap_host, " esi_sub=", tostring(req.is_esi_subrequest == true),
         " cond_etag=", cond_meta and cond_meta.etag or "-")
     local res = ngx.location.capture("/_nolsc_origin_capture", {
         method = ngx.HTTP_GET,
-        args = req.args ~= "" and req.args or nil,
+        args = cap_args ~= "" and cap_args or nil,
         vars = cap_vars,
         always_forward_body = false,
     })
@@ -426,7 +468,7 @@ local function make_lazy_resp(status_code, resp_http, cache_status, scope_label,
     end
 end
 
-local function make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, purge_counter, synth_state)
+local function make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, custom_key_ref, purge_counter, synth_state)
     local base_url_key = parts and parts.url_key or req.uri
     local req_http = ncl_headers.new(req.raw_headers or req.headers)
     local ncl_req = {
@@ -466,6 +508,10 @@ local function make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session,
     end
 
     local bereq = {
+        method = req.method,
+        host = req.headers["host"] or req.host,
+        uri = req.uri,
+        args = req.args,
         http = ncl_headers.new(req.raw_headers or req.headers),
         fastcgi_params = {},
     }
@@ -474,6 +520,11 @@ local function make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session,
         hash_data = function(val)
             if val ~= nil and tostring(val) ~= "" then
                 hash_parts[#hash_parts + 1] = tostring(val)
+            end
+        end,
+        set_hash_key = function(val)
+            if val ~= nil and tostring(val) ~= "" and custom_key_ref then
+                custom_key_ref.value = tostring(val)
             end
         end,
         purge = function(cmd)
@@ -556,34 +607,18 @@ end
 
 local function store_beresp(storage, res, beresp, req, parts, cookies_map, priv_session, cfg, now_ts)
     local cache_cfg = cfg.cache or {}
-    local allowed_statuses = cache_cfg.cacheable_statuses or { [200] = true }
-    local esi_enabled = (cfg.esi and cfg.esi.enabled ~= false and beresp.esi == true) or false
-
-    local cacheable = not beresp.uncacheable
-    local reason = nil
-    if not allowed_statuses[res.status] then
-        cacheable = false
-        reason = "status:" .. tostring(res.status)
-    elseif beresp.content_type and str.lower(beresp.content_type):find("text/event-stream", 1, true) then
-        cacheable = false
-        reason = "sse_response"
-    elseif not beresp.scope or beresp.scope == "no-cache" then
-        cacheable = false
-        reason = beresp.scope == "no-cache" and "explicit_no_cache" or "no_cache_headers"
-    elseif (beresp.ttl or 0) <= 0 then
-        cacheable = false
-        reason = "zero_ttl"
-    elseif beresp.scope == "public" and not beresp.allow_set_cookie and beresp.http and beresp.http["Set-Cookie"] ~= nil then
-        cacheable = false
-        reason = "set_cookie"
-    end
+    local eval = policy.evaluate_beresp(beresp, cfg)
+    local esi_enabled = eval.esi
+    local cacheable = eval.cacheable
+    local reason = eval.reason
+    local status_code = beresp.status or (res and res.status) or 200
 
     local plain_body = compression.decode_origin_body(res.body or "", beresp.raw_content_encoding, cfg)
-    local swr = beresp.swr ~= nil and beresp.swr or (cache_cfg.default_swr or 0)
-    local sie = beresp.sie ~= nil and beresp.sie or (cache_cfg.default_sie or 0)
+    local swr = eval.swr
+    local sie = eval.sie
 
-    dbg(cfg, "origin response uri=", req_uri(req), " status=", res.status,
-        " scope=", beresp.scope or "-", " ttl=", beresp.ttl or "-",
+    dbg(cfg, "origin response uri=", req_uri(req), " status=", status_code,
+        " scope=", eval.scope or "-", " ttl=", eval.ttl or "-",
         " swr=", swr, " sie=", sie,
         " esi=", tostring(esi_enabled), " tags=", #(beresp.tags or {}),
         " cacheable=", tostring(cacheable), " reason=", reason or "-",
@@ -632,16 +667,16 @@ local function store_beresp(storage, res, beresp, req, parts, cookies_map, priv_
         local seq = storage:next_seq() or 1
         local hdr_pairs = beresp.http and beresp.http.to_pairs({ skip_set_cookie = (scope_str == "public") }) or {}
         local meta = {
-            status = res.status,
+            status = status_code,
             headers = hdr_pairs,
             vhost = parts.vhost,
             scope = scope_str,
             url_key = parts.url_key,
-            tags = beresp.tags or {},
+            tags = eval.tags or {},
             created_at = now_ts,
             last_access = now_ts,
             seq = seq,
-            ttl = beresp.ttl,
+            ttl = eval.ttl,
             swr = swr,
             sie = sie,
             esi = esi_enabled,
@@ -851,13 +886,16 @@ end
 function M.handle(ctx, is_esi_subrequest)
     local t_start = ngx.now()
     local req = build_req_context(is_esi_subrequest)
+    local orig_req_keys = ncl_headers.new(req.raw_headers or req.headers).keys()
     local cfg = config_mod.for_vhost(req.host)
     local cache_cfg = cfg.cache or {}
     local storage = ctx.storage
     local cookies_map = str.parse_cookies(req.headers["cookie"])
     local parts = key_mod.build_request_parts(req, cfg)
+    local max_restarts = cache_cfg.ncl_max_restarts or 4
+    local max_retries = cache_cfg.ncl_max_retries or 2
 
-    -- Internal SWR Background Revalidate (bypass normal VCL lookup, run ncl_backend_fetch + ncl_backend_response)
+    -- Internal SWR Background Revalidate (honor ncl_init_bereq, ncl_backend_fetch, ncl_backend_error, ncl_backend_response)
     local reval_tok = req.headers["x-nolsc-revalidate"]
     if reval_tok and str.const_time_eq(reval_tok, cfg.internal_secret) then
         if req.headers["x-nolsc-orig-scheme"] then
@@ -871,34 +909,73 @@ function M.handle(ctx, is_esi_subrequest)
             priv_session = key_mod.resolve_private_session(cookies_map, cfg, priv_override)
         end
         local hash_parts = {}
+        local custom_key_ref = { value = nil }
         local purge_counter = { count = 0 }
         local synth_state = {}
-        local reval_ctx = make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, purge_counter, synth_state)
+        local reval_ctx = make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, custom_key_ref, purge_counter, synth_state)
         ncl_loader.run_hook("ncl_hash", cfg, reval_ctx)
-        parts = key_mod.build_request_parts(req, cfg, hash_parts)
-        ncl_loader.run_hook("ncl_backend_fetch", cfg, reval_ctx)
+        parts = key_mod.build_request_parts(req, cfg, hash_parts, custom_key_ref.value)
+        ncl_loader.run_init_bereq(cfg, reval_ctx)
         dbg(cfg, "background revalidate start uri=", req_uri(req))
-        local res = capture_from_origin(req, cfg, reval_ctx.bereq, nil)
-        if res and res.status < 500 then
-            local beresp = build_beresp_from_origin(res, cfg, ngx.time())
-            reval_ctx.beresp = beresp
-            ncl_loader.run_hook("ncl_backend_response", cfg, reval_ctx)
-            store_beresp(storage, res, beresp, req, parts, cookies_map, priv_session, cfg, ngx.time())
-            dbg(cfg, "background revalidate done uri=", req_uri(req), " status=", res.status)
-            ngx.status = 204
-            return ngx.exit(204)
+
+        local retries = 0
+        while retries <= max_retries do
+            local bf_act = ncl_loader.run_hook("ncl_backend_fetch", cfg, reval_ctx) or "fetch"
+            if bf_act == "abandon" then
+                dbg(cfg, "background revalidate abandoned uri=", req_uri(req))
+                ngx.status = 502
+                return ngx.exit(502)
+            end
+            local res = capture_from_origin(req, cfg, reval_ctx.bereq, nil, orig_req_keys)
+            if not res or res.status >= 500 then
+                local err_status = res and res.status or 502
+                reval_ctx.error_status = err_status
+                reval_ctx.beresp = {
+                    status = err_status,
+                    http = ncl_headers.new(res and res.header or {}),
+                    body = res and res.body or "Bad Gateway",
+                    has_stale = false,
+                    serve_stale = false,
+                }
+                local be_act = ncl_loader.run_hook("ncl_backend_error", cfg, reval_ctx) or "deliver"
+                if be_act == "retry" and retries < max_retries then
+                    retries = retries + 1
+                else
+                    dbg(cfg, "background revalidate FAILED uri=", req_uri(req), " status=", err_status, " act=", be_act)
+                    ngx.status = err_status
+                    return ngx.exit(err_status)
+                end
+            else
+                local beresp = build_beresp_from_origin(res, cfg, ngx.time())
+                reval_ctx.beresp = beresp
+                local br_act = ncl_loader.run_hook("ncl_backend_response", cfg, reval_ctx) or "deliver"
+                if br_act == "retry" and retries < max_retries then
+                    retries = retries + 1
+                elseif br_act == "abandon" then
+                    dbg(cfg, "background revalidate abandoned after response uri=", req_uri(req))
+                    ngx.status = 502
+                    return ngx.exit(502)
+                elseif br_act == "pass" then
+                    dbg(cfg, "background revalidate pass (not stored) uri=", req_uri(req))
+                    ngx.status = 204
+                    return ngx.exit(204)
+                else
+                    store_beresp(storage, res, beresp, req, parts, cookies_map, priv_session, cfg, ngx.time())
+                    dbg(cfg, "background revalidate done uri=", req_uri(req), " status=", beresp.status or res.status)
+                    ngx.status = 204
+                    return ngx.exit(204)
+                end
+            end
         end
-        dbg(cfg, "background revalidate FAILED uri=", req_uri(req), " status=", res and res.status or 502)
-        ngx.status = res and res.status or 502
-        return ngx.exit(ngx.status)
+        ngx.status = 502
+        return ngx.exit(502)
     end
 
-    local max_restarts = cache_cfg.ncl_max_restarts or 4
-    local max_retries = cache_cfg.ncl_max_retries or 2
     local restarts = 0
 
     while restarts <= max_restarts do
         local hash_parts = {}
+        local custom_key_ref = { value = nil }
         local purge_counter = { count = 0 }
         local synth_state = { status = 500, reason = "Internal Error", body = nil }
         local priv_session = nil
@@ -908,9 +985,10 @@ function M.handle(ctx, is_esi_subrequest)
             priv_session = key_mod.resolve_private_session(cookies_map, cfg, req.esi_priv_cookie)
         end
 
-        local ncl_ctx = make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, purge_counter, synth_state)
+        local ncl_ctx = make_ncl_ctx(cfg, req, parts, cookies_map, storage, priv_session, hash_parts, custom_key_ref, purge_counter, synth_state)
         local skip_lookup = false
         local no_store_pass = false
+        local hit_vetoed = false
         local ckey, entry, state_val
         local vcl_state = "recv"
         local do_restart = false
@@ -918,6 +996,27 @@ function M.handle(ctx, is_esi_subrequest)
         while vcl_state do
             if vcl_state == "recv" then
                 local act = ncl_loader.run_hook("ncl_recv", cfg, ncl_ctx) or "hash"
+                -- Propagate any req.{uri,args,host,http} mutations from ncl_recv
+                req.uri = ncl_ctx.req.uri or req.uri
+                req.args = ncl_ctx.req.args or ""
+                if ncl_ctx.req.host and ncl_ctx.req.host ~= "" then
+                    req.host = str.lower(ncl_ctx.req.host)
+                end
+                if ncl_ctx.req.http and type(ncl_ctx.req.http.to_map) == "function" then
+                    req.headers = str.normalize_headers_map(ncl_ctx.req.http.to_map())
+                    cookies_map = str.parse_cookies(req.headers["cookie"])
+                    ncl_ctx.req.cookies = cookies_map
+                end
+                parts = key_mod.build_request_parts(req, cfg)
+                ncl_ctx.req.url_key = parts.url_key
+                ncl_ctx.bereq.method = req.method
+                ncl_ctx.bereq.uri = req.uri
+                ncl_ctx.bereq.args = req.args
+                ncl_ctx.bereq.host = req.headers["host"] or req.host
+                ncl_ctx.bereq.http = ncl_headers.new(ncl_ctx.req.http.to_map())
+                -- Run parent-first pre-upstream defaults (e.g. LiteSpeed X-LSCACHE / fastcgi_params)
+                ncl_loader.run_init_bereq(cfg, ncl_ctx)
+
                 if act == "restart" then
                     do_restart = true
                     break
@@ -943,13 +1042,13 @@ function M.handle(ctx, is_esi_subrequest)
                     status_hdr.apply("bypass", "public", cfg, nil)
                     metrics.inc_request(parts.vhost, "bypass", "public")
                     if is_esi_subrequest then
-                        local res = capture_from_origin(req, cfg, ncl_ctx.bereq, nil)
+                        local res = capture_from_origin(req, cfg, ncl_ctx.bereq, nil, orig_req_keys)
                         ngx.status = res and res.status or 502
                         ngx.print(res and res.body or "")
                         return
                     end
                     clear_fcgi_vars()
-                    apply_bereq_to_ngx(ncl_ctx.bereq)
+                    apply_bereq_to_ngx(ncl_ctx.bereq, orig_req_keys)
                     return ngx.exec("@nolsc_upstream_pass")
                 end
 
@@ -985,20 +1084,24 @@ function M.handle(ctx, is_esi_subrequest)
 
             elseif vcl_state == "hash" then
                 hash_parts = {}
-                -- Rebind hash_data closure to new table
+                custom_key_ref.value = nil
                 ncl_ctx.nolsc.hash_data = function(val)
                     if val ~= nil and tostring(val) ~= "" then
                         hash_parts[#hash_parts + 1] = tostring(val)
+                    end
+                end
+                ncl_ctx.nolsc.set_hash_key = function(val)
+                    if val ~= nil and tostring(val) ~= "" then
+                        custom_key_ref.value = tostring(val)
                     end
                 end
                 ncl_loader.run_hook("ncl_hash", cfg, ncl_ctx)
                 local base_parts = key_mod.build_request_parts(req, cfg)
                 local base_vary = storage:get_vary(base_parts.base_key)
                 if base_vary and base_vary.no_vary then
-                    -- no-vary collapses ncl_hash extra vary parts (e.g. UA/Accept)
                     parts = base_parts
                 else
-                    parts = key_mod.build_request_parts(req, cfg, hash_parts)
+                    parts = key_mod.build_request_parts(req, cfg, hash_parts, custom_key_ref.value)
                 end
                 local now_ts = ngx.time()
                 ckey, entry, state_val = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now_ts)
@@ -1019,6 +1122,7 @@ function M.handle(ctx, is_esi_subrequest)
                 elseif act == "synth" then
                     vcl_state = "synth"
                 elseif act == "miss" then
+                    hit_vetoed = true
                     vcl_state = "miss"
                 elseif act == "pass" then
                     no_store_pass = true
@@ -1067,7 +1171,7 @@ function M.handle(ctx, is_esi_subrequest)
                         dbg(cfg, "miss lock acquired uri=", req_uri(req), " key=", ckey)
                         local now2 = ngx.time()
                         local ckey2, entry2, state2 = lookup_entry(storage, parts, req, cookies_map, priv_session, cfg, now2)
-                        if entry2 and (state2 == "fresh" or state2 == "stale") then
+                        if not hit_vetoed and entry2 and (state2 == "fresh" or state2 == "stale") then
                             dbg(cfg, "miss lock double-check hit uri=", req_uri(req), " state=", state2, " key=", ckey2)
                             lock:unlock()
                             locked = false
@@ -1096,10 +1200,20 @@ function M.handle(ctx, is_esi_subrequest)
                                 break
                             end
 
-                            local res = capture_from_origin(req, cfg, ncl_ctx.bereq, nil)
+                            local res = capture_from_origin(req, cfg, ncl_ctx.bereq, nil, orig_req_keys)
                             if not res or res.status >= 500 then
-                                dbg(cfg, "origin fetch failed uri=", req_uri(req), " status=", res and res.status or 502,
-                                    " sie_fallback=", tostring(entry ~= nil and (state_val == "sie_only" or state_val == "stale")))
+                                local err_status = res and res.status or 502
+                                local has_stale = (entry ~= nil and (state_val == "sie_only" or state_val == "stale"))
+                                dbg(cfg, "origin fetch failed uri=", req_uri(req), " status=", err_status,
+                                    " sie_fallback=", tostring(has_stale))
+                                ncl_ctx.error_status = err_status
+                                ncl_ctx.beresp = {
+                                    status = err_status,
+                                    http = ncl_headers.new(res and res.header or {}),
+                                    body = res and res.body or "Bad Gateway",
+                                    has_stale = has_stale,
+                                    serve_stale = has_stale,
+                                }
                                 local be_act = ncl_loader.run_hook("ncl_backend_error", cfg, ncl_ctx) or "deliver"
                                 if be_act == "retry" and retries < max_retries then
                                     retries = retries + 1
@@ -1109,9 +1223,13 @@ function M.handle(ctx, is_esi_subrequest)
                                     synth_state.reason = "Backend fetch failed"
                                     next_state = "synth"
                                     fetch_done = true
+                                elseif be_act == "synth" then
+                                    if locked and lock then lock:unlock(); locked = false end
+                                    next_state = "synth"
+                                    fetch_done = true
                                 else
                                     if locked and lock then lock:unlock(); locked = false end
-                                    if entry and (state_val == "sie_only" or state_val == "stale") then
+                                    if ncl_ctx.beresp.serve_stale and has_stale then
                                         local dact = deliver_entry(storage, ckey, entry, "stale", req, cfg, ncl_ctx, nil, t_start, priv_session)
                                         if dact == "restart" then
                                             do_restart = true
@@ -1121,10 +1239,11 @@ function M.handle(ctx, is_esi_subrequest)
                                         fetch_done = true
                                     else
                                         local fail_status = skip_lookup and "bypass" or "miss"
-                                        local resp_http = ncl_headers.new()
+                                        local resp_http = ncl_ctx.beresp.http or ncl_headers.new()
                                         apply_status_headers_to_resp(resp_http, fail_status, "public", cfg, nil)
-                                        local fail_body = res and res.body or "Bad Gateway"
-                                        local resp, get_mut = make_lazy_resp(res and res.status or 502, resp_http, fail_status, "public", function()
+                                        local fail_body = ncl_ctx.beresp.body or "Bad Gateway"
+                                        local final_err_status = ncl_ctx.beresp.status or err_status
+                                        local resp, get_mut = make_lazy_resp(final_err_status, resp_http, fail_status, "public", function()
                                             return fail_body
                                         end)
                                         ncl_ctx.resp = resp
@@ -1136,7 +1255,7 @@ function M.handle(ctx, is_esi_subrequest)
                                         else
                                             local mutated, mut_body = get_mut()
                                             if mutated then fail_body = mut_body end
-                                            ngx.status = resp.status or (res and res.status or 502)
+                                            ngx.status = resp.status or final_err_status
                                             apply_resp_headers_to_ngx(resp.http, cfg)
                                             metrics.inc_request(parts.vhost, fail_status, "public")
                                             ngx.print(fail_body)
@@ -1183,7 +1302,7 @@ function M.handle(ctx, is_esi_subrequest)
                                         resp_http["Content-Length"] = nil
                                         resp_http["Content-Encoding"] = nil
                                         apply_status_headers_to_resp(resp_http, out_status, scope_label, cfg, nil)
-                                        local resp = make_lazy_resp(res.status, resp_http, out_status, scope_label, function() return "" end)
+                                        local resp = make_lazy_resp(beresp.status or res.status, resp_http, out_status, scope_label, function() return "" end)
                                         ncl_ctx.resp = resp
                                         local dact = ncl_loader.run_hook("ncl_deliver", cfg, ncl_ctx)
                                         if dact == "restart" then
@@ -1191,7 +1310,7 @@ function M.handle(ctx, is_esi_subrequest)
                                         elseif dact == "synth" then
                                             next_state = "synth"
                                         else
-                                            ngx.status = resp.status or res.status
+                                            ngx.status = resp.status or beresp.status or res.status
                                             apply_resp_headers_to_ngx(resp.http, cfg)
                                             metrics.inc_request(parts.vhost, out_status, scope_label)
                                             local n = esi_proc.process_stream(plain_body, req.esi_depth or 0, cfg, metrics, req.host, stream_emit,
@@ -1233,7 +1352,7 @@ function M.handle(ctx, is_esi_subrequest)
                                         end
                                         apply_status_headers_to_resp(resp_http, out_status, scope_label, cfg, nil)
 
-                                        local resp, get_mut = make_lazy_resp(res.status, resp_http, out_status, scope_label, function()
+                                        local resp, get_mut = make_lazy_resp(beresp.status or res.status, resp_http, out_status, scope_label, function()
                                             return assembled_body
                                         end)
                                         ncl_ctx.resp = resp
@@ -1249,7 +1368,7 @@ function M.handle(ctx, is_esi_subrequest)
                                                 final_body = mut_body
                                                 out_enc = "identity"
                                             end
-                                            ngx.status = resp.status or res.status
+                                            ngx.status = resp.status or beresp.status or res.status
                                             apply_resp_headers_to_ngx(resp.http, cfg)
                                             metrics.inc_request(parts.vhost, out_status, scope_label)
                                             metrics.observe_latency("origin", ngx.now() - t_start)
@@ -1290,6 +1409,7 @@ function M.handle(ctx, is_esi_subrequest)
                 local synth_http = ncl_headers.new({
                     ["Content-Type"] = synth_state.content_type or "text/plain",
                 })
+                apply_status_headers_to_resp(synth_http, "synth", "public", cfg, nil)
                 local synth_body = synth_state.body or (synth_state.reason and (synth_state.reason .. "\n") or "")
                 local resp, get_mut = make_lazy_resp(synth_state.status or 500, synth_http, "synth", "public", function()
                     return synth_body
@@ -1304,6 +1424,8 @@ function M.handle(ctx, is_esi_subrequest)
                 if mutated then synth_body = mut_body end
                 ngx.status = resp.status or (synth_state.status or 500)
                 apply_resp_headers_to_ngx(resp.http, cfg)
+                metrics.inc_request(parts.vhost, "synth", "public")
+                metrics.observe_latency("edge", ngx.now() - t_start)
                 if req.method ~= "HEAD" then
                     ngx.print(synth_body)
                 end
@@ -1328,10 +1450,14 @@ end
 
 function M.handle_bypass_headers(ctx)
     local host = str.lower(ngx.var.host or ngx.var.http_host or "localhost")
+    local uri = ngx.var.uri or "/"
+    local args = ngx.var.args or ""
     local cfg = config_mod.for_vhost(host)
     local raw_resp = ngx.resp.get_headers()
     local resp_http = ncl_headers.new(raw_resp)
+    apply_status_headers_to_resp(resp_http, "bypass", "public", cfg, nil)
     local before_keys = resp_http.keys()
+    local raw_req = ngx.req.get_headers()
     local cookies_map = str.parse_cookies(ngx.var.http_cookie)
     local pscope = key_mod.resolve_private_session(cookies_map, cfg).scope
 
@@ -1340,8 +1466,13 @@ function M.handle_bypass_headers(ctx)
         req = {
             method = ngx.req.get_method(),
             host = host,
-            uri = ngx.var.uri or "/",
+            scheme = ngx.var.scheme or "http",
+            uri = uri,
+            args = args,
+            url_key = uri .. (args ~= "" and ("?" .. args) or ""),
+            remote_addr = ngx.var.remote_addr,
             cookies = cookies_map,
+            http = ncl_headers.new(raw_req),
         },
         resp = {
             http = resp_http,
@@ -1353,7 +1484,7 @@ function M.handle_bypass_headers(ctx)
                 if not cmd or not ctx.storage then return 0 end
                 local n = purger.execute_commands(ctx.storage, host, { cmd }, pscope, ngx.time())
                 dbg(cfg, "purge executed (pipe response header) uri=",
-                    (ngx.var.uri or "-") .. (ngx.var.args and ngx.var.args ~= "" and ("?" .. ngx.var.args) or ""),
+                    uri .. (args ~= "" and ("?" .. args) or ""),
                     " purged=", tostring(n))
                 return n
             end,

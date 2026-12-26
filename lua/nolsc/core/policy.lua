@@ -21,7 +21,6 @@ function M.should_bypass_request(req, cookies_map, cfg)
         return true, "authorization"
     end
 
-    -- Explicit cache bypass header from client/debug? No, only internal revalidate handled separately.
     local uri = req.uri or "/"
     for _, pat in ipairs(cache_cfg.bypass_uri_patterns or {}) do
         if uri:match(pat) then
@@ -29,7 +28,6 @@ function M.should_bypass_request(req, cookies_map, cfg)
         end
     end
 
-    -- If request is an ESI subrequest, allow bypass cookies to still evaluate inside ESI handler
     if not req.is_esi_subrequest then
         for _, bcookie in ipairs(cache_cfg.bypass_cookies or {}) do
             for cname in pairs(cookies_map or {}) do
@@ -43,56 +41,46 @@ function M.should_bypass_request(req, cookies_map, cfg)
     return false, nil
 end
 
--- Hard/streaming bypasses cannot go through the origin-capture flow
--- (capture forces GET and drops the request body, and assembly would
--- destroy streaming): non-cacheable methods, WebSocket upgrades, SSE.
--- All other bypass reasons (URI pattern, bypass cookie, Authorization)
--- are "soft": skip the cache lookup only, then fetch + process + store
--- exactly like a MISS so an `esi=on` response is still assembled.
 local HARD_BYPASS_REASONS = { method = true, websocket = true, sse = true }
 
 function M.is_hard_bypass(reason)
     return HARD_BYPASS_REASONS[reason] == true
 end
 
-function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
-    local cache_cfg = cfg.cache or {}
-    -- ESI is orthogonal to cacheability: propagate it on every return
-    -- path (including non-cacheable ones) so the caller assembles any
-    -- response whose headers advertise ESI, cacheable or not.
-    local esi_enabled = (cfg.esi and cfg.esi.enabled ~= false and parsed.esi == true) or false
+-- Single source of truth for response cacheability evaluation, used by both
+-- engine.lua:store_beresp and policy.evaluate_response.
+function M.evaluate_beresp(beresp, cfg)
+    local cache_cfg = (cfg and cfg.cache) or {}
+    local esi_enabled = (cfg and cfg.esi and cfg.esi.enabled ~= false and beresp.esi == true) or false
     local allowed_statuses = cache_cfg.cacheable_statuses or { [200] = true }
+    local status = beresp.status or 200
+
+    local cacheable = not beresp.uncacheable
+    local reason = nil
+    local scope = beresp.scope
+    local ttl = beresp.ttl
+
     if not allowed_statuses[status] then
-        return { cacheable = false, reason = "status:" .. tostring(status), esi = esi_enabled }
-    end
-
-    if parsed.headers["content-type"] and str.lower(parsed.headers["content-type"]):find("text/event-stream", 1, true) then
-        return { cacheable = false, reason = "sse_response", esi = esi_enabled }
-    end
-
-    local scope = parsed.scope
-    local ttl = parsed.ttl
-
-    -- If no explicit cache directive was given by origin, consult default_ttl
-    if not scope then
+        cacheable = false
+        reason = "status:" .. tostring(status)
+    elseif beresp.content_type and str.lower(beresp.content_type):find("text/event-stream", 1, true) then
+        cacheable = false
+        reason = "sse_response"
+    elseif not scope then
         local dttl = cache_cfg.default_ttl or 0
-        if dttl <= 0 then
-            return { cacheable = false, reason = "no_cache_headers", esi = esi_enabled }
+        if dttl > 0 then
+            scope = "public"
+            ttl = ttl or dttl
+        else
+            cacheable = false
+            reason = "no_cache_headers"
         end
-        scope = "public"
-        ttl = dttl
+    elseif scope == "no-cache" then
+        cacheable = false
+        reason = "explicit_no_cache"
     end
 
-    if scope == "no-cache" then
-        return { cacheable = false, reason = "explicit_no_cache", esi = esi_enabled }
-    end
-
-    -- Set-Cookie handling: do not cache Set-Cookie responses publicly unless explicitly allowed (e.g. by NCL).
-    if parsed.set_cookie and scope == "public" and not parsed.allow_set_cookie then
-        return { cacheable = false, reason = "set_cookie", esi = esi_enabled }
-    end
-
-    if ttl == nil then
+    if cacheable and ttl == nil then
         if scope == "public" or scope == "private" then
             ttl = cache_cfg.default_public_ttl or 300
         else
@@ -100,17 +88,35 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
         end
     end
 
-    if ttl <= 0 then
-        return { cacheable = false, reason = "zero_ttl", esi = esi_enabled }
+    if cacheable and (ttl or 0) <= 0 then
+        cacheable = false
+        reason = "zero_ttl"
     end
 
-    local swr = parsed.swr
-    if swr == nil then
-        swr = cache_cfg.default_swr or 0
+    if cacheable and scope == "public" and not beresp.allow_set_cookie then
+        local has_sc = (beresp.set_cookie ~= nil)
+            or (beresp.http and beresp.http["Set-Cookie"] ~= nil)
+        if has_sc then
+            cacheable = false
+            reason = "set_cookie"
+        end
     end
-    local sie = parsed.sie
-    if sie == nil then
-        sie = cache_cfg.default_sie or 0
+
+    local swr = beresp.swr
+    if swr == nil then swr = cache_cfg.default_swr or 0 end
+    local sie = beresp.sie
+    if sie == nil then sie = cache_cfg.default_sie or 0 end
+
+    if not cacheable then
+        return {
+            cacheable = false,
+            scope = scope,
+            ttl = ttl,
+            swr = swr,
+            sie = sie,
+            esi = esi_enabled,
+            reason = reason,
+        }
     end
 
     return {
@@ -120,10 +126,28 @@ function M.evaluate_response(status, parsed, cfg, is_esi_subrequest)
         swr = swr,
         sie = sie,
         esi = esi_enabled,
+        tags = beresp.tags or {},
+        vary = beresp.vary,
+        no_vary = beresp.no_vary,
+    }
+end
+
+function M.evaluate_response(status, parsed, cfg, _is_esi_subrequest)
+    return M.evaluate_beresp({
+        status = status,
+        scope = parsed.scope,
+        ttl = parsed.ttl,
+        swr = parsed.swr,
+        sie = parsed.sie,
+        esi = parsed.esi == true,
         tags = parsed.tags or {},
         vary = parsed.vary,
         no_vary = parsed.no_vary,
-    }
+        allow_set_cookie = parsed.allow_set_cookie == true,
+        set_cookie = parsed.set_cookie,
+        content_type = parsed.headers and parsed.headers["content-type"] or parsed.content_type,
+        uncacheable = false,
+    }, cfg)
 end
 
 return M

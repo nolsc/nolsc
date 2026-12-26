@@ -86,7 +86,7 @@ function M.format_priv_set_cookie(name, val, cfg, is_https)
     return sc
 end
 
-function M.build_request_parts(req, cfg, hash_parts)
+function M.build_request_parts(req, cfg, extra_hash_parts, custom_key)
     local cache_cfg = cfg.cache or {}
     local vhost = str.lower(req.host or "default")
     local scheme = str.lower(req.scheme or "http")
@@ -94,11 +94,16 @@ function M.build_request_parts(req, cfg, hash_parts)
     local path = req.uri or "/"
     local cquery = str.canonical_query(req.args or "", cache_cfg.strip_query_prefixes, cache_cfg.strip_query_exact)
     local url_key = path .. (cquery ~= "" and ("?" .. cquery) or "")
+    local identity = vhost .. "|" .. scheme .. "|" .. method .. "|" .. url_key
     local base_raw
-    if hash_parts and #hash_parts > 0 then
-        base_raw = table.concat(hash_parts, "|")
+    if custom_key and custom_key ~= "" then
+        -- Explicit full-key replacement stays isolated per vhost (scope/vary still applied in build_cache_key).
+        base_raw = vhost .. "|custom|" .. tostring(custom_key)
+    elseif extra_hash_parts and #extra_hash_parts > 0 then
+        -- hash_data is strictly additive to request identity.
+        base_raw = identity .. "|" .. table.concat(extra_hash_parts, "|")
     else
-        base_raw = vhost .. "|" .. scheme .. "|" .. method .. "|" .. url_key
+        base_raw = identity
     end
     local base_key = str.sha256_hex(base_raw)
 
