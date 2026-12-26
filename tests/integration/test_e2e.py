@@ -257,10 +257,12 @@ def test_04_protocol_precedence_and_std_http():
     # Forwarded client-IP headers reach the origin (effective X-Real-IP
     # via map) and drive IP allowlists (admin gate sees XFF client).
     st, _he, _sc, be = req(PROXY_PORT, "/echo-ip", headers={
-        "X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.7"})
+        "X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.7",
+        "X-Forwarded-Proto": "https"})
     de = json.loads(be.decode())
     assert de["x_real_ip"] == "203.0.113.7", de
     assert de["x_forwarded_for"] and de["x_forwarded_for"].startswith("203.0.113.7"), de
+    assert de["x_forwarded_proto"] == "https", de
     st, _ha, _sc, ba = req(ADMIN_PORT, "/_nolsc/api/v1/stats", headers={
         "Authorization": f"Bearer {ADMIN_TOKEN}", "X-Forwarded-For": "203.0.113.9"})
     assert st == 401 and b"ip not allowed" in ba, \
@@ -353,6 +355,27 @@ def test_08_stampede_and_swr():
     st, hf, _sc, bf = req(PROXY_PORT, "/slow")
     assert st == 200 and hf["x-nolsc-cache"] == "hit"
     assert "Slow render #2" in bf.decode()
+
+    # SWR loopback is HTTP; origin must still see the original https scheme.
+    fp = {"X-Forwarded-Proto": "https"}
+    st, hp1, _sc, bp1 = req(PROXY_PORT, "/echo-proto", headers=fp)
+    dp1 = json.loads(bp1.decode())
+    assert st == 200 and hp1["x-nolsc-cache"] == "miss" and dp1["x_forwarded_proto"] == "https", dp1
+    st, _rh, res = admin_req("/_nolsc/api/v1/purge", "POST", {
+        "vhost": "localhost", "tags": ["echo-proto"], "mode": "stale"
+    })
+    assert st == 200 and res["ok"]
+    st, hps, _sc, bps = req(PROXY_PORT, "/echo-proto", headers=fp)
+    assert st == 200 and hps["x-nolsc-cache"] == "stale"
+    dp_hit = None
+    for _ in range(30):
+        time.sleep(0.2)
+        st, hph, _sc, bph = req(PROXY_PORT, "/echo-proto", headers=fp)
+        dp_hit = json.loads(bph.decode())
+        if hph["x-nolsc-cache"] == "hit" and dp_hit.get("n", 0) > dp1["n"]:
+            break
+    assert dp_hit and dp_hit["x_forwarded_proto"] == "https", dp_hit
+    assert dp_hit["n"] > dp1["n"], dp_hit
 
 
 def test_09_parallel_esi():
@@ -620,6 +643,8 @@ def test_10_php_fastcgi():
     assert dep["x_real_ip"] == "203.0.113.7", dep
     assert dep["x_forwarded_for"] == "203.0.113.7", dep
     assert dep["x_forwarded_proto"] == "https", dep
+    assert dep["request_scheme"] == "https", dep
+    assert dep["https"] == "on", dep
 
 
 def test_11_crawler_metrics_and_cli():

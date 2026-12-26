@@ -329,6 +329,19 @@ local function matches_conditional_304(req, meta)
     return false
 end
 
+local function effective_scheme(req)
+    local s = req and req.scheme
+    if s == "https" or s == "http" then return s end
+    if ngx.var.scheme == "https" then return "https" end
+    return "http"
+end
+
+local function apply_cap_scheme(req)
+    local s = effective_scheme(req)
+    ngx.var.nolsc_cap_scheme = s
+    return s
+end
+
 local function capture_from_origin(req, cfg, bereq, cond_meta, orig_req_keys)
     clear_fcgi_vars()
     apply_bereq_to_ngx(bereq, orig_req_keys)
@@ -358,6 +371,7 @@ local function capture_from_origin(req, cfg, bereq, cond_meta, orig_req_keys)
         nolsc_cap_uri = cap_uri,
         nolsc_cap_args = cap_args,
         nolsc_cap_host = cap_host,
+        nolsc_cap_scheme = apply_cap_scheme(req),
     }
     if bereq and type(bereq.fastcgi_params) == "table" then
         for k, v in pairs(bereq.fastcgi_params) do
@@ -898,8 +912,9 @@ function M.handle(ctx, is_esi_subrequest)
     -- Internal SWR Background Revalidate (honor ncl_init_bereq, ncl_backend_fetch, ncl_backend_error, ncl_backend_response)
     local reval_tok = req.headers["x-nolsc-revalidate"]
     if reval_tok and str.const_time_eq(reval_tok, cfg.internal_secret) then
-        if req.headers["x-nolsc-orig-scheme"] then
-            req.scheme = req.headers["x-nolsc-orig-scheme"]
+        local orig_scheme = req.headers["x-nolsc-orig-scheme"]
+        if orig_scheme == "http" or orig_scheme == "https" then
+            req.scheme = orig_scheme
         end
         local priv_session = nil
         local priv_override = req.headers["x-nolsc-priv"]
@@ -1049,6 +1064,7 @@ function M.handle(ctx, is_esi_subrequest)
                     end
                     clear_fcgi_vars()
                     apply_bereq_to_ngx(ncl_ctx.bereq, orig_req_keys)
+                    apply_cap_scheme(req)
                     return ngx.exec("@nolsc_upstream_pass")
                 end
 

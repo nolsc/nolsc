@@ -141,7 +141,7 @@ NoLSC ships **no TLS listeners** — terminate TLS in NoLSC with your own `ssl` 
 
 - **Cache keys include the scheme**: http and https variants of a URL are separate entries; purge epochs are scheme-agnostic, so one purge invalidates both.
 - **Forwarded headers**: when `cache.trust_forwarded_headers` is true (default), the effective scheme (`X-Forwarded-Proto`/`X-Forwarded-Scheme`/`Forwarded`), client IP (`X-Real-IP`/`X-Forwarded-For`, walked right-to-left past trusted hops) and host (`X-Forwarded-Host`) are honored; set `cache.trust_forwarded_headers = false` for directly exposed vhosts, or pin `cache.trusted_proxies` (IPs/CIDRs) to restrict trust to specific peers. The `Secure` flag on the `nolsc_priv` cookie follows the effective scheme.
-- SWR background revalidation always fetches over loopback HTTP and restores the original scheme for cache-key purposes.
+- SWR background revalidation always fetches over loopback HTTP and restores the original scheme for cache keys and origin `X-Forwarded-Proto` / FastCGI `REQUEST_SCHEME`.
 
 ## Running Tests
 

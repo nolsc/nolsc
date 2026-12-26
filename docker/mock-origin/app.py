@@ -128,6 +128,18 @@ class Handler(BaseHTTPRequestHandler):
             }), {"Content-Type": "application/json", "Cache-Control": "no-store"})
             return
 
+        if path == "/echo-proto":
+            n = inc("echo-proto")
+            self._send(200, json.dumps({
+                "n": n,
+                "x_forwarded_proto": self.headers.get("X-Forwarded-Proto"),
+            }), {
+                "Content-Type": "application/json",
+                "X-LiteSpeed-Cache-Control": "public,max-age=60",
+                "X-LiteSpeed-Tag": "echo-proto",
+            })
+            return
+
         # 4b) Private no-vary (stored under empty vary tuple; must HIT)
         if path == "/novary-private":
             n = inc("novary-private")

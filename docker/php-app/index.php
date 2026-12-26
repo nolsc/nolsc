@@ -27,6 +27,8 @@ if ($uri === '/echo-ip') {
         'x_real_ip' => $_SERVER['HTTP_X_REAL_IP'] ?? null,
         'x_forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
         'x_forwarded_proto' => $_SERVER['HTTP_X_FORWARDED_PROTO'] ?? null,
+        'request_scheme' => $_SERVER['REQUEST_SCHEME'] ?? null,
+        'https' => $_SERVER['HTTPS'] ?? null,
         'remote_addr' => $_SERVER['REMOTE_ADDR'] ?? null,
     ]);
     exit;
