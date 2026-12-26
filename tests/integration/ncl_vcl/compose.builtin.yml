@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Compose override to run NoLSC in pure Standard HTTP `builtin` NCL mode.
+services:
+  nolsc:
+    environment:
+      NOLSC_NCL_PROGRAM: "builtin"

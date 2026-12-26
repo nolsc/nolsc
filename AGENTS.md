@@ -12,10 +12,11 @@ This file documents the approved architecture, design decisions, invariants, rep
 
 ## 2. Core Architectural Decisions
 
-### 2.1 Dual Protocol Support
-- **LiteSpeed Drop-In Compatibility**: Supports `X-LiteSpeed-Cache-Control` (`public`, `private`, `no-cache`, `no-vary`, `shared`, `max-age=<N>`, `esi=on`), `X-LiteSpeed-Tag`, `X-LiteSpeed-Purge` (hard/stale, tag, prefix `tag=cat_*`, URL, `*`/`all`, `private,*`, semicolon-chained multi-commands), `X-LiteSpeed-Vary` (`cookie=...`, `value=...`, `env=...`), and upstream capability advertisement (`X-LSCACHE: on,crawler,esi` on `proxy_pass` and `LSCACHE_ADV_CACHE=1` + `HTTP_X_LSCACHE` on `fastcgi_pass`).
-- **Standard HTTP Semantics**: Supports RFC 9111 (`Cache-Control` including `s-maxage`, `max-age`, `public`, `private`, `no-cache`, `no-store`, `stale-while-revalidate`, `stale-if-error`), `Expires`, `ETag`/`If-None-Match` (`304 Not Modified`), `Last-Modified`/`If-Modified-Since`, `Vary`, `Surrogate-Control` (`ESI/1.0`, `max-age`, `no-store`), `Surrogate-Key`/`Cache-Tag`, and emits RFC 9211 `Cache-Status` + `Age` + `X-NoLSC-Cache` + toggleable `X-LiteSpeed-Cache`.
-- **Precedence**: `X-LiteSpeed-*` / `X-NoLSC-*` directives override standard `Cache-Control` when present. Internal origin headers (`X-LiteSpeed-Purge`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Vary`, `X-LiteSpeed-Cache-Control`) are stripped from client responses unless `cache.debug_headers = true`.
+### 2.1 Dual Protocol Support & VCL-Faithful NCL Architecture
+- **Pure Standard HTTP Core (`builtin`)**: `lua/nolsc/protocol/http.lua`, `lua/nolsc/protocol/status.lua`, `lua/nolsc/ncl/builtin.lua`, and `lua/nolsc/core/{engine,key,policy,purger}.lua` contain **zero LiteSpeed-specific logic**. Standard HTTP semantics cover RFC 9111 (`Cache-Control` including `s-maxage`, `max-age`, `public`, `private`, `no-cache`, `no-store`, `stale-while-revalidate`, `stale-if-error`), `Expires`, `ETag`/`If-None-Match` (`304 Not Modified`), `Last-Modified`/`If-Modified-Since`, `Vary`, `Surrogate-Control` (`ESI/1.0`, `max-age`, `no-store`), `Surrogate-Key`/`Cache-Tag`, and RFC 9211 `Cache-Status` + `Age` + `X-NoLSC-Cache`.
+- **LiteSpeed Drop-In NCL Program (`litespeed`, default)**: `lua/nolsc/ncl/litespeed.lua` (`extends = "builtin"`) paired with `lua/nolsc/protocol/litespeed.lua` implements `X-LiteSpeed-Cache-Control`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Purge` / `X-LiteSpeed-Purge2` (hard/stale, tag, bare tags, prefix `tag=cat_*`, URL, `*`/`all`, `private,*`, semicolon-chained multi-commands), `X-LiteSpeed-Vary`, dynamic upstream capability advertisement (`ctx.bereq.http["X-LSCACHE"]` on `proxy_pass` and `ctx.bereq.fastcgi_params` `LSCACHE_ADV_CACHE`/`HTTP_X_LSCACHE`/`LSCACHE_VARY_COOKIE` mapped to `$nolsc_fcgi_*` with `if_not_empty` on `fastcgi_pass`), and toggleable `X-LiteSpeed-Cache`.
+- **VCL-Style Lifecycle & Safe Sandbox**: `engine.lua` drives all 13 Varnish-VCL-style hooks (`ncl_recv`, `ncl_pipe`, `ncl_pipe_response`, `ncl_pass`, `ncl_hash`, `ncl_purge`, `ncl_hit`, `ncl_miss`, `ncl_backend_fetch`, `ncl_backend_response`, `ncl_backend_error`, `ncl_deliver`, `ncl_synth`) plus parent-first `ncl_init_bereq` defaults, bounded `restart` (`cache.ncl_max_restarts`) and `retry` (`cache.ncl_max_retries`), hit-veto loop guard (`hit_vetoed`), additive `ctx.nolsc.hash_data` (with explicit vhost-isolated `set_hash_key`), `req`/`bereq` URI/args/host/header rewrites, `beresp.status` mutability, `ncl_backend_error` (`ctx.error_status`, `ctx.beresp.{status,http,body,has_stale,serve_stale}`, `"synth"`), case-insensitive `.http` metatables (`lua/nolsc/ncl/headers.lua`; always iterate via `.keys()`/`.to_pairs()` rather than `__pairs` in LuaJIT), and lazy `ctx.resp.body` mutation so header-only `ncl_deliver` preserves zero-CPU pre-compressed edge variants. Custom NCL programs (`cache.ncl_program` / `NOLSC_NCL_PROGRAM`) run inside an allowlist sandbox blocking `os`, `io`, `ffi`, `loadfile`, raw `_G`, and non-`nolsc.*` `require()` unless `cache.ncl_unsafe_env = true`, and hot-reload via `cache.ncl_reload_check_sec` file `mtime` checks or `POST /_nolsc/api/v1/ncl/reload`. Note: `ncl_recv` `"pass"` is a soft bypass (skips lookup/lock, still assembles ESI and allows storing per policy); `ncl_hit`/`ncl_miss`/`ncl_backend_response` `"pass"` skips storing; `"pipe"` streams zero-copy through `@nolsc_upstream_pass`.
+- **Precedence**: In the default `litespeed` NCL program, `X-LiteSpeed-*` / `X-NoLSC-*` directives override standard `Cache-Control` when present. Internal origin headers (`X-LiteSpeed-Purge*`, `X-LiteSpeed-Tag`, `X-LiteSpeed-Vary`, `X-LiteSpeed-Cache-Control`) are stripped from client responses unless `cache.debug_headers = true`.
 
 ### 2.2 Modular Rust ↔ LuaJIT FFI Boundary
 - **Integration Mechanism**: LuaJIT FFI calling C-ABI `cdylib` `.so` libraries (`ffi.load`) for nanosecond call overhead without Lua C-API stack marshalling.
@@ -75,17 +76,18 @@ This file documents the approved architecture, design decisions, invariants, rep
 | `rust/crates/nolsc-storage/` | `StorageBackend` trait + `LmdbDiskBackend` (LMDB + sharded blobs + O(1) epochs + janitor) |
 | `lua/nolsc/ffi/` | LuaJIT `ffi.cdef` + `ffi.load` + `ffi.gc` bindings for all 3 `.so` libraries |
 | `lua/nolsc/storage/` | Lua `StorageAdapter` interface (`interface.lua`), `lmdb_disk.lua`, `memory.lua`, adapter guide |
-| `lua/nolsc/protocol/` | LiteSpeed + RFC 9111 response parser, purge grammar parser, response status headers |
-| `lua/nolsc/core/` | Dynamic Vary key builder (`key.lua`), policy, compression orchestrator, purger, `engine.lua` |
+| `lua/nolsc/protocol/` | Split Standard HTTP parser (`http.lua`), LiteSpeed protocol helpers (`litespeed.lua`), `status.lua`, `purge_parser.lua`, compatibility facade (`parser.lua`) |
+| `lua/nolsc/ncl/` | VCL-faithful NCL runtime: case-insensitive `.http` metatable (`headers.lua`), sandboxed loader/chain runner (`loader.lua`), pure Standard HTTP (`builtin.lua`), default LiteSpeed layer (`litespeed.lua`) |
+| `lua/nolsc/core/` | Protocol-agnostic Varnish-VCL state machine (`engine.lua`), dynamic key builder (`key.lua`), policy, compression orchestrator, purger |
 | `lua/nolsc/esi/` | Parallel `ngx.location.capture_multi` ESI assembler (`processor.lua`) |
 | `lua/nolsc/crawler/` | XML sitemap/index parser (`sitemap.lua`) + load-throttled cosocket warmer (`worker.lua`) |
 | `lua/nolsc/observability/` | Prometheus `/metrics` (`metrics.lua`) + authenticated REST API (`admin_api.lua`) |
 | `lua/nolsc/util/` | String/HMAC/negotiation helpers (`str.lua`) + cosocket HTTP/1.1 client (`http_client.lua`) |
-| `conf/` | `nginx.conf`, `nolsc.config.lua`, `vhosts/{proxy,fastcgi,admin}.conf`, reusable `nolsc/*.conf` snippets (`nolsc-vars.conf`, capture/upstream body fragments per upstream type, full `nolsc-locations-{proxy,fastcgi}.conf` sets to include in any server block via relative `include nolsc/...`) |
+| `conf/` | `nginx.conf`, `nolsc.config.lua`, `nolsc.ncl.example.lua`, `vhosts/{proxy,fastcgi,admin}.conf`, reusable `nolsc/*.conf` snippets (`nolsc-vars.conf`, capture/upstream body fragments per upstream type with dynamic `$nolsc_fcgi_*` `if_not_empty`, full `nolsc-locations-{proxy,fastcgi}.conf` sets to include in any server block via relative `include nolsc/...`) |
 | `admin-ui/index.html` | Zero-build single-page Admin Dashboard |
 | `bin/nolsc-cli` | Portable Bash + `curl` CLI for health, stats, purge, inspect, and crawler |
 | `docker/` | `Dockerfile.bookworm`, `Dockerfile.alpine`, `docker-compose.yml`, `mock-origin/`, `php-app/` |
-| `tests/` | Rust unit tests (`cargo test`), LuaJIT unit tests (`tests/unit/run_all.lua`, incl. [8/8] storage-backend actions for lmdb_disk+memory), 12-suite Python E2E (`tests/integration/test_e2e.py`), storage load test (`tests/load/storage_load.lua`, `make load-storage`) |
+| `tests/` | Rust unit tests (`cargo test`), 14-suite LuaJIT unit tests (`tests/unit/run_all.lua`, incl. [8/14] storage-backend actions and [10-14/14] NCL VCL/sandbox/isolation tests), 12-suite Python E2E (`tests/integration/test_e2e.py`) + NCL VCL compose overrides (`tests/integration/ncl_vcl/`), storage load test (`tests/load/storage_load.lua`, `make load-storage`) |
 
 ---
 
@@ -98,11 +100,14 @@ make test-rust
 # 2. Build & start Bookworm Docker Compose stack (:8080 Proxy, :8081 FastCGI, :9080 Admin)
 make up
 
-# 3. LuaJIT FFI & Lua unit tests (7 suites)
+# 3. LuaJIT FFI, protocol & NCL unit tests (14 suites)
 make test-lua
 
 # 4. 12-suite E2E integration tests (proxy, FastCGI, ESI, compression, SWR, stampede, crawler, restart persistence)
 make test-e2e
+# Optional NCL VCL isolation & custom lifecycle modes:
+docker compose -f docker/docker-compose.yml -f tests/integration/ncl_vcl/compose.builtin.yml up -d nolsc && NOLSC_E2E_MODE=builtin python3 tests/integration/test_e2e.py
+docker compose -f docker/docker-compose.yml -f tests/integration/ncl_vcl/compose.custom.yml up -d nolsc && NOLSC_E2E_MODE=custom python3 tests/integration/test_e2e.py
 
 # 5. Optional Alpine musl image build & LuaJIT FFI smoke test
 make test-alpine

@@ -3,6 +3,8 @@ local cjson = require("cjson.safe")
 local config_mod = require("nolsc.config")
 local str = require("nolsc.util.str")
 local key_mod = require("nolsc.core.key")
+local ncl_loader = require("nolsc.ncl.loader")
+local ncl_headers = require("nolsc.ncl.headers")
 local purger = require("nolsc.core.purger")
 local metrics = require("nolsc.observability.metrics")
 local crawler = require("nolsc.crawler.worker")
@@ -188,7 +190,42 @@ function M.handle(ctx)
                 ["accept"] = args.accept or "text/html",
             },
         }
-        local parts = key_mod.build_request_parts(fake_req, vcfg)
+        local base_parts = key_mod.build_request_parts(fake_req, vcfg)
+        local hash_parts = {}
+        local custom_hash_key = nil
+        local inspect_ctx = {
+            cfg = vcfg,
+            req = {
+                method = fake_req.method,
+                host = fake_req.host,
+                scheme = fake_req.scheme,
+                uri = fake_req.uri,
+                args = fake_req.args,
+                url_key = base_parts.url_key,
+                cookies = {},
+                http = ncl_headers.new(fake_req.headers),
+            },
+            nolsc = {
+                hash_data = function(val)
+                    if val ~= nil and tostring(val) ~= "" then
+                        hash_parts[#hash_parts + 1] = tostring(val)
+                    end
+                end,
+                set_hash_key = function(val)
+                    if val ~= nil and tostring(val) ~= "" then
+                        custom_hash_key = tostring(val)
+                    end
+                end,
+            },
+        }
+        ncl_loader.run_hook("ncl_hash", vcfg, inspect_ctx)
+        local base_vary = ctx.storage:get_vary(base_parts.base_key)
+        local parts
+        if base_vary and base_vary.no_vary then
+            parts = base_parts
+        else
+            parts = key_mod.build_request_parts(fake_req, vcfg, hash_parts, custom_hash_key)
+        end
         local vary_spec = ctx.storage:get_vary(parts.base_key)
         local vtuple = key_mod.compute_vary_tuple(fake_req, {}, vary_spec, vcfg)
         local ckey = key_mod.build_cache_key(parts.base_key, "public", vtuple)
@@ -209,6 +246,9 @@ function M.handle(ctx)
             validity = validity,
             meta = meta,
         })
+    elseif uri == "/_nolsc/api/v1/ncl/reload" and method == "POST" then
+        local gen = ncl_loader.trigger_reload()
+        return send_json(200, { ok = true, generation = gen })
     elseif uri == "/_nolsc/api/v1/crawler/start" and method == "POST" then
         local st, cerr = crawler.start(body_tbl, cfg)
         if not st then

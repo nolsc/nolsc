@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Compose override to run NoLSC with the custom VCL-style NCL test program.
+services:
+  nolsc:
+    environment:
+      NOLSC_NCL_PROGRAM: "/etc/nolsc/custom_vcl.lua"
+    volumes:
+      - ../tests/integration/ncl_vcl/custom_vcl.lua:/etc/nolsc/custom_vcl.lua:ro
