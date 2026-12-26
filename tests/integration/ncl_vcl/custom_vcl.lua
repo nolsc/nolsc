@@ -32,6 +32,11 @@ function M.ncl_recv(ctx)
         return "purge"
     end
 
+    if req.uri == "/vcl-rewrite-recv" then
+        req.uri = "/public"
+        return "hash"
+    end
+
     -- Fall through to litespeed -> builtin
     return nil
 end
@@ -47,6 +52,9 @@ end
 function M.ncl_hit(ctx)
     if ctx.req and ctx.req.http and ctx.req.http["X-Force-Pass"] == "1" then
         return "pass"
+    end
+    if ctx.req and ctx.req.http and ctx.req.http["X-Force-Miss"] == "1" then
+        return "miss"
     end
     return "deliver"
 end
@@ -90,12 +98,20 @@ function M.ncl_backend_fetch(ctx)
     if ctx.bereq and ctx.bereq.http then
         ctx.bereq.http["X-NCL-Backend-Fetch"] = "1"
     end
-    return nil
+    if ctx.req and ctx.req.uri == "/vcl-rewrite-bereq" and ctx.bereq then
+        ctx.bereq.uri = "/public"
+    end
+    -- Returning "fetch" early must still preserve litespeed's ncl_init_bereq defaults
+    return "fetch"
 end
 
 function M.ncl_backend_response(ctx)
     local beresp = ctx.beresp
     if not beresp then return nil end
+
+    if ctx.req and ctx.req.http and ctx.req.http["X-Override-Status"] == "1" then
+        beresp.status = 201
+    end
 
     if ctx.req and ctx.req.uri == "/vcl-retry" then
         local key = ctx.req.http and ctx.req.http["X-Retry-Key"] or "default"
@@ -120,6 +136,12 @@ end
 function M.ncl_backend_error(ctx)
     if ctx.req and ctx.req.uri == "/vcl-backend-error" then
         return "abandon"
+    end
+    if ctx.req and ctx.req.uri == "/esi-frag-fail" and ctx.error_status and ctx.error_status >= 500 then
+        if ctx.nolsc and ctx.nolsc.synth then
+            ctx.nolsc.synth(503, "Custom backend error", "CUSTOM_ERR_" .. tostring(ctx.error_status))
+        end
+        return "synth"
     end
     return "deliver"
 end

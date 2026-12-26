@@ -941,7 +941,7 @@ do
     assert_true(hash_joined:find("img=webp", 1, true) ~= nil, "litespeed ncl_hash emits img=webp: " .. hash_joined)
     assert_true(hash_joined:find("mobile=1", 1, true) ~= nil, "litespeed ncl_hash emits mobile=1: " .. hash_joined)
     assert_true(hash_joined:find("lscv=abc", 1, true) ~= nil, "litespeed ncl_hash emits lscv=abc: " .. hash_joined)
-    litespeed.ncl_backend_fetch(ls_ctx)
+    litespeed.ncl_init_bereq(ls_ctx)
     assert_eq(ls_bereq_http["X-LSCACHE"], "on,crawler,esi", "litespeed sets X-LSCACHE")
     assert_eq(ls_ctx.bereq.fastcgi_params.LSCACHE_ADV_CACHE, "1", "litespeed sets LSCACHE_ADV_CACHE")
     assert_eq(ls_ctx.bereq.fastcgi_params.HTTP_X_LSCACHE, "on,crawler,esi", "litespeed sets HTTP_X_LSCACHE")
@@ -957,6 +957,77 @@ do
     assert_eq(ls_beresp_http["X-LiteSpeed-Purge"], nil, "litespeed strips purge header")
     litespeed.ncl_deliver(ls_ctx)
     assert_eq(ls_ctx.resp.http["X-LiteSpeed-Cache"], "hit,private", "litespeed sets X-LiteSpeed-Cache")
+    local synth_ctx = { cfg = ls_cfg, resp = { http = ncl_headers.new(), cache_status = "synth", scope = "public" } }
+    litespeed.ncl_synth(synth_ctx)
+    assert_eq(synth_ctx.resp.http["X-LiteSpeed-Cache"], "miss", "litespeed ncl_synth sets X-LiteSpeed-Cache")
+    local pipe_ctx = { cfg = ls_cfg, resp = { http = ncl_headers.new(), cache_status = "bypass", scope = "public" }, nolsc = { purge = function() return 0 end } }
+    litespeed.ncl_pipe_response(pipe_ctx)
+    assert_eq(pipe_ctx.resp.http["X-LiteSpeed-Cache"], "miss", "litespeed ncl_pipe_response sets X-LiteSpeed-Cache")
+end
+
+progress("Testing audit regressions: additive hash, chain cache, init_bereq merge, backend_error synth")
+do
+    local key_mod = require("nolsc.core.key")
+    local ncl_loader = require("nolsc.ncl.loader")
+    local ncl_headers = require("nolsc.ncl.headers")
+    local cfg_mod = require("nolsc.config")
+    local cfg = cfg_mod.defaults()
+
+    -- Additive hash_data keeps distinct URLs separate
+    local r1 = { method = "GET", scheme = "http", host = "example.com", uri = "/a", args = "", headers = {} }
+    local r2 = { method = "GET", scheme = "http", host = "example.com", uri = "/b", args = "", headers = {} }
+    local p1 = key_mod.build_request_parts(r1, cfg, { "tier=free" })
+    local p2 = key_mod.build_request_parts(r2, cfg, { "tier=free" })
+    assert_true(p1.base_key ~= p2.base_key, "additive hash_data must include request identity")
+
+    -- Explicit custom_key isolates by vhost
+    local r3 = { method = "GET", scheme = "http", host = "other.com", uri = "/a", args = "", headers = {} }
+    local c1 = key_mod.build_request_parts(r1, cfg, {}, "shared-key")
+    local c2 = key_mod.build_request_parts(r2, cfg, {}, "shared-key")
+    local c3 = key_mod.build_request_parts(r3, cfg, {}, "shared-key")
+    assert_eq(c1.base_key, c2.base_key, "custom_key shares within same vhost")
+    assert_true(c1.base_key ~= c3.base_key, "custom_key isolates across vhosts")
+
+    -- resolve_chain returns cached table until reset_cache / trigger_reload
+    ncl_loader.reset_cache()
+    local ch1 = ncl_loader.resolve_chain({ cache = { ncl_program = "litespeed" } })
+    local ch2 = ncl_loader.resolve_chain({ cache = { ncl_program = "litespeed" } })
+    assert_true(ch1 == ch2, "resolve_chain should be cached")
+    ncl_loader.trigger_reload()
+    local ch3 = ncl_loader.resolve_chain({ cache = { ncl_program = "litespeed" } })
+    assert_true(ch1 ~= ch3, "trigger_reload should invalidate chain cache")
+
+    -- ncl_backend_error accepts "synth"
+    assert_true(ncl_loader.VALID_RETURNS.ncl_backend_error.synth == true, "ncl_backend_error must allow synth")
+
+    -- run_init_bereq runs parent-first and merges fastcgi_params
+    local tmp_dir = "/tmp/nolsc_ncl_init_" .. tostring(ngx and ngx.worker and ngx.worker.pid() or "1") .. "_" .. tostring(os.time())
+    os.execute("rm -rf " .. tmp_dir .. " && mkdir -p " .. tmp_dir)
+    local pfile = tmp_dir .. "/init_child.lua"
+    local f = assert(io.open(pfile, "w"))
+    f:write([[
+        local M = { extends = "litespeed" }
+        function M.ncl_init_bereq(ctx)
+            ctx.bereq.fastcgi_params.CUSTOM_PARAM = "yes"
+        end
+        function M.ncl_backend_fetch(_ctx)
+            return "fetch"
+        end
+        return M
+    ]])
+    f:close()
+    ncl_loader.reset_cache()
+    local icfg = cfg_mod.defaults()
+    icfg.cache.ncl_program = pfile
+    local ictx = {
+        cfg = icfg,
+        bereq = { http = ncl_headers.new(), fastcgi_params = {} },
+    }
+    ncl_loader.run_init_bereq(icfg, ictx)
+    assert_eq(ictx.bereq.http["X-LSCACHE"], "on,crawler,esi", "parent init_bereq must run even with child terminal return")
+    assert_eq(ictx.bereq.fastcgi_params.LSCACHE_ADV_CACHE, "1", "parent fastcgi_params preserved")
+    assert_eq(ictx.bereq.fastcgi_params.CUSTOM_PARAM, "yes", "child fastcgi_params merged")
+    os.execute("rm -rf " .. tmp_dir)
 end
 
 progress_done()

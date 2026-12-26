@@ -766,6 +766,43 @@ def test_ncl_custom_vcl_lifecycle():
     # ncl_backend_response retry
     st, hrt, _sc, _brt = req(PROXY_PORT, "/vcl-retry", headers={"X-Retry-Key": "e2e-1"})
     assert hrt.get("x-ncl-retried") == "2", f"expected retry count 2: {hrt}"
+
+    # Audit regression 1: ncl_hit returning "miss" must NOT infinite-loop
+    st, h_hm, _sc, b_hm = req(PROXY_PORT, "/public", headers={"X-Tier": "free", "X-Force-Miss": "1"})
+    assert st == 200 and h_hm["x-nolsc-cache"] == "miss", f"expected ncl_hit->miss refresh: {st} {h_hm}"
+    assert "Public Page #" in b_hm.decode()
+
+    # Audit regression 2: hash_data is additive (/override with same X-Tier must NOT collide with /public)
+    st, h_ov, _sc, b_ov = req(PROXY_PORT, "/override", headers={"X-Tier": "free"})
+    assert st == 200 and h_ov["x-nolsc-cache"] == "miss" and "Override #" in b_ov.decode()
+
+    # Audit regression 3: ncl_backend_fetch returning "fetch" early still sends LiteSpeed FastCGI params
+    st, h_php, _sc, b_php = req(FCGI_PORT, "/hello-php")
+    assert st == 200
+    d_php = json.loads(b_php.decode())
+    assert d_php.get("lscache_adv_cache") == "1" and d_php.get("http_x_lscache") == "on,crawler,esi", d_php
+
+    # Audit regression 4: req.uri rewrite in ncl_recv and bereq.uri rewrite in ncl_backend_fetch
+    st, _hrr, _sc, b_rr = req(PROXY_PORT, "/vcl-rewrite-recv")
+    assert st == 200 and "Public Page #" in b_rr.decode()
+    st, _hrb, _sc, b_rb = req(PROXY_PORT, "/vcl-rewrite-bereq")
+    assert st == 200 and "Public Page #" in b_rb.decode()
+
+    # Audit regression 5: beresp.status override + ncl_backend_error synth
+    st, _hos, _sc, _bos = req(PROXY_PORT, "/public", headers={"X-Tier": "status-test", "X-Override-Status": "1"})
+    assert st == 201, f"expected overridden beresp.status=201, got {st}"
+    st, h_be, _sc, b_be = req(PROXY_PORT, "/esi-frag-fail")
+    assert st == 503 and "CUSTOM_ERR_500" in b_be.decode(), f"expected ncl_backend_error synth: {st} {b_be}"
+    assert h_be.get("x-nolsc-cache") == "synth" and h_be.get("x-litespeed-cache") == "miss"
+
+    # Audit regression 6: synth & pipe carry status headers + X-LiteSpeed-Cache
+    assert hs.get("x-nolsc-cache") == "synth" and hs.get("x-litespeed-cache") == "miss"
+    assert hp.get("x-nolsc-cache") == "bypass" and hp.get("x-litespeed-cache") == "miss"
+
+    # Audit regression 7: Admin NCL hot-reload endpoint
+    st_rl, _hrl, res_rl = admin_req("/_nolsc/api/v1/ncl/reload", "POST", {})
+    assert st_rl == 200 and res_rl.get("ok") is True and res_rl.get("generation", 0) >= 1
+
     print("NCL CUSTOM VCL LIFECYCLE SUITE PASSED!")
 
 
