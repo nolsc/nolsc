@@ -165,7 +165,7 @@ function M.ncl_synth(ctx)
     if ctx.resp and ctx.resp.http then
         ctx.resp.http["X-NCL-Synth"] = "1"
     end
-    return "deliver"
+    return nil
 end
 
 return M
